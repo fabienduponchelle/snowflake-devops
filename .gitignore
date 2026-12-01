@@ -1,0 +1,11 @@
+# Personal workspace - not tracked by git
+_local/
+
+# Snowflake system files
+.snowflake/
+
+# Snowflake auto-generated files
+**/.folder
+
+# Snowflake DCM Projects out files
+**/out/
