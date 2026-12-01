@@ -1,0 +1,16 @@
+# ─────────────────────────────────────────────────────────────
+# CODEOWNERS: who reviews what. The LAST matching pattern wins.
+# Solo test: every path points to my account.
+# Real life: one GitHub team per data product (e.g. @org/team-sales).
+# ─────────────────────────────────────────────────────────────
+
+# Default owner: whole repository
+*                     @fabienduponchelle
+
+# CI/CD, repository rules, scripts: platform team
+/.github/             @fabienduponchelle
+/scripts/             @fabienduponchelle
+
+# Data products: each data product team
+/dcm/master_data/     @fabienduponchelle
+/dcm/sales/           @fabienduponchelle
