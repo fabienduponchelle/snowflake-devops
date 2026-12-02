@@ -1,0 +1,108 @@
+# =============================================================================
+# DCM - Plan STAGING (PR to develop)
+# On every pull request to develop: detect which DCM projects changed,
+# run "snow dcm plan" against DCM_STAGING for each of them, and post the plan
+# as a PR comment. The RESULT job is the required status check for develop.
+# Based on Snowflake-Labs sample "DCM 2) Test PR to main".
+# =============================================================================
+name: "DCM - Plan STAGING (PR to develop)"
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: ["develop"]
+
+permissions:
+  contents: read
+
+# A new push on the same PR cancels the previous, now outdated, plan.
+concurrency:
+  group: dcm-plan-staging-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  DETECT:
+    name: "Detect changed DCM projects"
+    runs-on: ubuntu-latest
+    outputs:
+      projects: ${{ steps.detect.outputs.projects }}
+    steps:
+      - name: Checkout repository (full history for diff)
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: List DCM projects changed by this PR
+        id: detect
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          # Top-level folders under dcm/ touched by the PR
+          CHANGED=$(git diff --name-only "origin/${BASE_REF}...HEAD" -- dcm/ | cut -d/ -f2 | sort -u)
+          PROJECTS=()
+          for p in $CHANGED; do
+            # Keep only real DCM projects (folder with a manifest.yml)
+            if [ -f "dcm/$p/manifest.yml" ]; then
+              PROJECTS+=("$p")
+            fi
+          done
+          if [ ${#PROJECTS[@]} -eq 0 ]; then
+            JSON='[]'
+          else
+            JSON=$(printf '%s\n' "${PROJECTS[@]}" | jq -R . | jq -s -c .)
+          fi
+          echo "Changed DCM projects: $JSON"
+          echo "projects=$JSON" >> "$GITHUB_OUTPUT"
+
+  PLAN:
+    name: "Plan ${{ matrix.project }} on DCM_STAGING"
+    needs: DETECT
+    if: needs.DETECT.outputs.projects != '[]'
+    runs-on: ubuntu-latest
+    environment: DCM_STAGING
+    permissions:
+      id-token: write        # OIDC token for Snowflake
+      contents: read
+      pull-requests: write   # post the plan as a PR comment
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ${{ fromJson(needs.DETECT.outputs.projects) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: DCM plan against STAGING
+        uses: snowflakedb/snowflake-actions/dcm/plan@v3
+        with:
+          target: DCM_STAGING
+          project-path: dcm/${{ matrix.project }}/
+          comment-on-pr: "true"
+
+  RESULT:
+    name: "DCM plan STAGING - result"
+    needs: [DETECT, PLAN]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Aggregate plan results
+        env:
+          DETECT_RESULT: ${{ needs.DETECT.result }}
+          PLAN_RESULT: ${{ needs.PLAN.result }}
+          PROJECTS: ${{ needs.DETECT.outputs.projects }}
+        run: |
+          echo "Detect: $DETECT_RESULT | Plan: $PLAN_RESULT | Projects: $PROJECTS"
+          if [ "$DETECT_RESULT" != "success" ]; then
+            echo "::error::Project detection failed."
+            exit 1
+          fi
+          if [ "$PLAN_RESULT" = "skipped" ]; then
+            echo "No DCM project changed: nothing to plan."
+            exit 0
+          fi
+          if [ "$PLAN_RESULT" != "success" ]; then
+            echo "::error::At least one DCM plan failed."
+            exit 1
+          fi
+          echo "All DCM plans succeeded."
