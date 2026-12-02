@@ -1,0 +1,49 @@
+# =============================================================================
+# DCM - Test connections
+# Checks, for every DCM project and every environment, that GitHub can log in
+# to Snowflake (OIDC workload identity) with the deployer role declared as
+# project_owner in the project's manifest.yml.
+# Based on Snowflake-Labs sample "DCM 1) Test Connections".
+# Trigger: manual only (Actions tab > Run workflow).
+# =============================================================================
+name: "DCM - Test connections"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write   # required to request the OIDC token
+  contents: read
+
+jobs:
+  CONNECTION_TEST:
+    name: "${{ matrix.project }} / ${{ matrix.target }}"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false            # run every combination even if one fails
+      matrix:
+        project: [master_data, sales]
+        target: [DCM_DEV, DCM_STAGING, DCM_PROD]
+    # The GitHub environment name must match the manifest target name
+    # and the SUBJECT of the Snowflake service user.
+    environment: ${{ matrix.target }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Test Snowflake connection
+        id: connect
+        uses: snowflakedb/snowflake-actions/dcm/connection-test@v3
+        with:
+          target: ${{ matrix.target }}
+          project-path: dcm/${{ matrix.project }}/   # must end with "/"
+          # snowflake-user intentionally left unset: OIDC service users
+          # are identified from the GitHub token (see Snowflake actions README).
+
+      - name: Show result
+        if: always()
+        run: |
+          echo "Result:          ${{ steps.connect.outputs.result }}"
+          echo "Account:         ${{ steps.connect.outputs.connection-account }}"
+          echo "Role:            ${{ steps.connect.outputs.connection-role }}"
+          echo "Project exists:  ${{ steps.connect.outputs.project-exists }}"
