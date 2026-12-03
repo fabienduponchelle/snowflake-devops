@@ -1,0 +1,159 @@
+# =============================================================================
+# DCM - Rebuild dev branch and deploy DEV
+# The "dev" branch is generated, never edited by hand and never merged anywhere:
+#   dev = develop + every open PR labelled "deploy-dev" (merged in PR number order)
+# On conflict: the PR is commented, dev and the DEV environment are left unchanged.
+# Then the DCM projects that differ between the previous and the new dev branch
+# are deployed to DCM_DEV, one at a time, in dependency order.
+# DROP operations are allowed in DEV (removing a feature must remove its objects).
+# =============================================================================
+name: "DCM - Rebuild dev and deploy DEV"
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed, labeled, unlabeled]
+    branches: ["develop", "main"]   # main: hotfix PRs can be tested in DEV too
+  push:
+    branches: ["develop"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Rebuilds are queued, never run in parallel. Only the latest pending run is kept,
+# which is fine: every run rebuilds dev from the current state.
+concurrency:
+  group: dcm-rebuild-dev
+  cancel-in-progress: false
+
+env:
+  DEV_BRANCH: dev
+  BASE_BRANCH: develop
+  DEV_LABEL: deploy-dev
+  # Deployment order: dependencies first. Projects not listed are deployed last.
+  DEPLOY_ORDER: "master_data sales"
+
+jobs:
+  REBUILD:
+    name: "Rebuild dev branch"
+    # PRs from forks cannot push to this repository: ignore them.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write        # force-push the dev branch
+      pull-requests: write   # list labelled PRs, comment on conflicts
+    outputs:
+      projects: ${{ steps.rebuild.outputs.projects }}
+      dev_sha: ${{ steps.rebuild.outputs.dev_sha }}
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Rebuild dev = develop + PRs labelled deploy-dev
+        id: rebuild
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin --prune
+
+          OLD_DEV=$(git rev-parse -q --verify "origin/${DEV_BRANCH}" || echo "")
+          git checkout -B "$DEV_BRANCH" "origin/${BASE_BRANCH}"
+
+          # Open PRs with the label, same repository only, oldest first
+          PRS=$(gh pr list --state open --label "$DEV_LABEL" --limit 100 \
+                  --json number,headRefName,isCrossRepository \
+                  --jq 'sort_by(.number) | .[] | select(.isCrossRepository == false) | "\(.number) \(.headRefName)"')
+
+          INCLUDED=""
+          while read -r NUM BRANCH; do
+            [ -z "${NUM:-}" ] && continue
+            echo "Merging PR #${NUM} (${BRANCH})"
+            if ! git merge --no-ff --no-edit -m "dev: include PR #${NUM} (${BRANCH})" "origin/${BRANCH}"; then
+              git merge --abort || true
+              MSG="Cannot add this PR to the \`${DEV_BRANCH}\` branch: merge conflict with \`${BASE_BRANCH}\`"
+              if [ -n "$INCLUDED" ]; then MSG="${MSG} or with PRs already included:${INCLUDED}"; fi
+              MSG="${MSG}. The DEV environment was not updated. Rebase this branch on \`${BASE_BRANCH}\`, coordinate with the other PR authors, or remove the \`${DEV_LABEL}\` label."
+              gh pr comment "$NUM" --body "$MSG" || true
+              echo "::error::Merge conflict while including PR #${NUM} (${BRANCH}). dev and DEV left unchanged."
+              exit 1
+            fi
+            INCLUDED="${INCLUDED} #${NUM}"
+          done <<< "$PRS"
+          echo "PRs included in dev:${INCLUDED:- none}"
+
+          # Push only if the content changed
+          if [ -n "$OLD_DEV" ] && [ "$(git rev-parse "${DEV_BRANCH}^{tree}")" = "$(git rev-parse "${OLD_DEV}^{tree}")" ]; then
+            echo "dev content unchanged: nothing to push, nothing to deploy."
+            echo "projects=[]" >> "$GITHUB_OUTPUT"
+            echo "dev_sha=${OLD_DEV}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git push --force origin "$DEV_BRANCH"
+          NEW_DEV=$(git rev-parse HEAD)
+
+          # Projects to deploy: all of them the first time, otherwise those that changed
+          ALL=$(find dcm -mindepth 2 -maxdepth 2 -name manifest.yml | cut -d/ -f2 | sort -u)
+          if [ -z "$OLD_DEV" ]; then
+            CANDIDATES="$ALL"
+          else
+            CANDIDATES=$(git diff --name-only "$OLD_DEV" "$NEW_DEV" -- dcm/ | cut -d/ -f2 | sort -u)
+          fi
+          ORDERED=()
+          for p in $DEPLOY_ORDER; do
+            if echo "$CANDIDATES" | grep -qx "$p" && [ -f "dcm/$p/manifest.yml" ]; then
+              ORDERED+=("$p")
+            fi
+          done
+          for p in $CANDIDATES; do
+            if [ -f "dcm/$p/manifest.yml" ] && ! printf '%s\n' "${ORDERED[@]}" | grep -qx "$p"; then
+              ORDERED+=("$p")
+            fi
+          done
+          if [ ${#ORDERED[@]} -eq 0 ]; then
+            JSON='[]'
+          else
+            JSON=$(printf '%s\n' "${ORDERED[@]}" | jq -R . | jq -s -c .)
+          fi
+          echo "Projects to deploy to DEV (in order): $JSON"
+          echo "projects=$JSON" >> "$GITHUB_OUTPUT"
+          echo "dev_sha=${NEW_DEV}" >> "$GITHUB_OUTPUT"
+
+  DEPLOY:
+    name: "Deploy ${{ matrix.project }} to DCM_DEV"
+    needs: REBUILD
+    if: needs.REBUILD.outputs.projects != '[]' && needs.REBUILD.outputs.projects != ''
+    runs-on: ubuntu-latest
+    environment: DCM_DEV
+    permissions:
+      id-token: write        # OIDC token for Snowflake
+      contents: read
+    strategy:
+      max-parallel: 1        # one project at a time, in the order given
+      fail-fast: true
+      matrix:
+        project: ${{ fromJson(needs.REBUILD.outputs.projects) }}
+    steps:
+      - name: Checkout the rebuilt dev branch
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.REBUILD.outputs.dev_sha }}
+
+      - name: DCM plan against DEV
+        uses: snowflakedb/snowflake-actions/dcm/plan@v3
+        with:
+          target: DCM_DEV
+          project-path: dcm/${{ matrix.project }}/
+          comment-on-pr: "false"
+
+      - name: DCM deploy to DEV
+        uses: snowflakedb/snowflake-actions/dcm/deploy@v3
+        with:
+          target: DCM_DEV
+          project-path: dcm/${{ matrix.project }}/
+          allow-drops: "true"    # DEV only: removing a feature must drop its objects
+          comment-on-pr: "false"
