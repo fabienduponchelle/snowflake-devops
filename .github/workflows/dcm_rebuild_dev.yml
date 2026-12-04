@@ -3,14 +3,24 @@
 # The "dev" branch is generated, never edited by hand and never merged anywhere:
 #   dev = develop + every open PR labelled "deploy-dev" (merged in PR number order)
 # On conflict: the PR is commented, dev and the DEV environment are left unchanged.
-# Then the DCM projects that differ between the previous and the new dev branch
-# are deployed to DCM_DEV, one at a time, in dependency order.
+# Then the DCM projects that differ between the last successfully deployed dev
+# (tag "dev-deployed") and the new dev branch are deployed to DCM_DEV, one at a
+# time, in dependency order; a failed deployment is caught up by the next run.
 # DROP operations are allowed in DEV (removing a feature must remove its objects).
+#
+# SECURITY: pull_request_target, not pull_request.
+#   - This workflow file is read from the PR base branch (develop or main,
+#     reviewed code), never from the PR: a PR cannot change what runs with the
+#     DCM_DEV credentials. The run ref is develop or main, so the DCM_DEV
+#     environment can be restricted to these branches.
+#   - The rebuild only merges branches (git), it never executes PR code.
+#   - The dev content is not reviewed: the Snowflake account of the manifests
+#     is checked before each deployment.
 # =============================================================================
 name: "DCM - Rebuild dev and deploy DEV"
 
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, synchronize, reopened, closed, labeled, unlabeled]
     branches: ["develop", "main"]   # main: hotfix PRs can be tested in DEV too
   push:
@@ -30,6 +40,8 @@ env:
   DEV_BRANCH: dev
   BASE_BRANCH: develop
   DEV_LABEL: deploy-dev
+  # Moving tag on the dev commit last deployed successfully to DEV (never a v* tag)
+  DEPLOYED_TAG: dev-deployed
   # Deployment order: dependencies first. Projects not listed are deployed last.
   DEPLOY_ORDER: "master_data sales"
 
@@ -37,7 +49,7 @@ jobs:
   REBUILD:
     name: "Rebuild dev branch"
     # PRs from forks cannot push to this repository: ignore them.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       contents: write        # force-push the dev branch
@@ -59,7 +71,8 @@ jobs:
           set -euo pipefail
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch origin --prune
+          # --tags --force: also fetch the moving tag DEPLOYED_TAG (it may point to a former dev commit)
+          git fetch origin --prune --tags --force
 
           OLD_DEV=$(git rev-parse -q --verify "origin/${DEV_BRANCH}" || echo "")
           git checkout -B "$DEV_BRANCH" "origin/${BASE_BRANCH}"
@@ -88,20 +101,24 @@ jobs:
 
           # Push only if the content changed
           if [ -n "$OLD_DEV" ] && [ "$(git rev-parse "${DEV_BRANCH}^{tree}")" = "$(git rev-parse "${OLD_DEV}^{tree}")" ]; then
-            echo "dev content unchanged: nothing to push, nothing to deploy."
-            echo "projects=[]" >> "$GITHUB_OUTPUT"
-            echo "dev_sha=${OLD_DEV}" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "dev content unchanged: nothing to push."
+            NEW_DEV="$OLD_DEV"
+          else
+            git push --force origin "$DEV_BRANCH"
+            NEW_DEV=$(git rev-parse HEAD)
           fi
-          git push --force origin "$DEV_BRANCH"
-          NEW_DEV=$(git rev-parse HEAD)
 
-          # Projects to deploy: all of them the first time, otherwise those that changed
+          # Projects to deploy: those that differ from the LAST SUCCESSFUL DEV deployment
+          # (tag DEPLOYED_TAG, moved by the MARK job), not from the previous dev branch:
+          # a failed or cancelled deployment is caught up by the next run.
           ALL=$(find dcm -mindepth 2 -maxdepth 2 -name manifest.yml | cut -d/ -f2 | sort -u)
-          if [ -z "$OLD_DEV" ]; then
+          DEPLOYED=$(git rev-parse -q --verify "refs/tags/${DEPLOYED_TAG}^{commit}" || echo "")
+          if [ -z "$DEPLOYED" ]; then
+            echo "No ${DEPLOYED_TAG} tag: every project is deployed."
             CANDIDATES="$ALL"
           else
-            CANDIDATES=$(git diff --name-only "$OLD_DEV" "$NEW_DEV" -- dcm/ | cut -d/ -f2 | sort -u)
+            echo "Changes since the last successful DEV deployment: ${DEPLOYED}"
+            CANDIDATES=$(git diff --name-only "$DEPLOYED" "$NEW_DEV" -- dcm/ | cut -d/ -f2 | sort -u)
           fi
           ORDERED=()
           for p in $DEPLOY_ORDER; do
@@ -142,6 +159,25 @@ jobs:
         uses: actions/checkout@v5
         with:
           ref: ${{ needs.REBUILD.outputs.dev_sha }}
+          persist-credentials: false
+
+      # dev holds unreviewed PRs: never send the OIDC token to another Snowflake account.
+      - name: Check the Snowflake account of the manifest
+        env:
+          MANIFEST: dcm/${{ matrix.project }}/manifest.yml
+          EXPECTED_ACCOUNT: ${{ vars.SNOWFLAKE_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          if [ -z "$EXPECTED_ACCOUNT" ]; then
+            echo "::error::Repository variable SNOWFLAKE_ACCOUNT is not set."
+            exit 1
+          fi
+          ACCOUNTS=$(yq -r '.targets[].account_identifier' "$MANIFEST" | sort -u)
+          if [ "$ACCOUNTS" != "$EXPECTED_ACCOUNT" ]; then
+            echo "::error::$MANIFEST must target the account $EXPECTED_ACCOUNT only (found: $(echo $ACCOUNTS))."
+            exit 1
+          fi
+          echo "Account checked: $EXPECTED_ACCOUNT"
 
       - name: DCM plan against DEV
         uses: snowflakedb/snowflake-actions/dcm/plan@v3
@@ -157,3 +193,26 @@ jobs:
           project-path: dcm/${{ matrix.project }}/
           allow-drops: "true"    # DEV only: removing a feature must drop its objects
           comment-on-pr: "false"
+  MARK:
+    name: "Mark dev as deployed"
+    needs: [REBUILD, DEPLOY]
+    # DEPLOY skipped = nothing differed from the last deployment: dev is deployed as well
+    if: >-
+      always() && needs.REBUILD.result == 'success' && needs.REBUILD.outputs.dev_sha != '' &&
+      (needs.DEPLOY.result == 'success' || needs.DEPLOY.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write        # move the DEPLOYED_TAG tag
+    steps:
+      - name: Move the deployed tag to the deployed dev commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEV_SHA: ${{ needs.REBUILD.outputs.dev_sha }}
+        run: |
+          set -euo pipefail
+          if gh api "repos/${GITHUB_REPOSITORY}/git/refs/tags/${DEPLOYED_TAG}" > /dev/null 2>&1; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${DEPLOYED_TAG}" -f sha="$DEV_SHA" -F force=true > /dev/null
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${DEPLOYED_TAG}" -f sha="$DEV_SHA" > /dev/null
+          fi
+          echo "${DEPLOYED_TAG} -> ${DEV_SHA}"

@@ -5,6 +5,8 @@
 # An empty plan means the environment matches its branch. Any planned change
 # means something was modified outside the CI (drift): the job fails and an
 # issue labelled "drift" is opened.
+# Each job first waits until no deployment of its environment is running
+# (a plan taken during a deployment would report a false drift).
 # Trigger: every Monday morning, or manual.
 # =============================================================================
 name: "DCM - Drift check (weekly control plan)"
@@ -59,12 +61,41 @@ jobs:
     permissions:
       id-token: write                    # OIDC token for Snowflake
       contents: read
+      actions: read                      # list the deployment runs of this environment
     strategy:
       fail-fast: false
       matrix:
         project: ${{ fromJson(needs.PREPARE.outputs.projects) }}
         target: [DCM_STAGING, DCM_PROD]
     steps:
+      # A plan taken during a deployment of the same environment reports a false drift.
+      # The concurrency group of the deployment workflows is NOT reused here: a concurrency
+      # group keeps only one pending run, so a queued drift check would cancel a pending
+      # deployment (a merged change would then never be deployed). Wait instead.
+      - name: Wait for running deployments on this environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOY_WORKFLOW: ${{ matrix.target == 'DCM_PROD' && 'dcm_deploy_prod.yml' || 'dcm_deploy_staging.yml' }}
+          MAX_WAIT_SECONDS: "3600"
+        run: |
+          set -euo pipefail
+          WAITED=0
+          while true; do
+            ACTIVE=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$DEPLOY_WORKFLOW" --limit 20 \
+                       --json status --jq '[.[] | select(.status != "completed")] | length')
+            if [ "$ACTIVE" -eq 0 ]; then
+              echo "No running deployment ($DEPLOY_WORKFLOW)."
+              break
+            fi
+            if [ "$WAITED" -ge "$MAX_WAIT_SECONDS" ]; then
+              echo "::error::$DEPLOY_WORKFLOW still running after ${MAX_WAIT_SECONDS}s: drift check not run (not a drift)."
+              exit 1
+            fi
+            echo "$ACTIVE run(s) of $DEPLOY_WORKFLOW not completed: waiting..."
+            sleep 30
+            WAITED=$((WAITED + 30))
+          done
+
       - name: Checkout the branch deployed on this environment
         uses: actions/checkout@v5
         with:

@@ -1,6 +1,7 @@
 # =============================================================================
 # DCM - Deploy STAGING (push to develop)
-# After a merge into develop: deploy the changed DCM projects to DCM_STAGING,
+# After a merge into develop: deploy the DCM projects changed since the last
+# successful STAGING deployment (not only by this push) to DCM_STAGING,
 # one at a time, in dependency order. DROP operations are blocked unless the
 # merged PR has the "allow-drops" label (or the manual run allows them).
 # Manual run: redeploy selected projects, e.g. after a PROD -> STAGING clone.
@@ -41,6 +42,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read    # read the labels of the merged PR
+      actions: read          # find the last successful STAGING deployment
     outputs:
       projects: ${{ steps.select.outputs.projects }}
       allow_drops: ${{ steps.drops.outputs.allow_drops }}
@@ -53,9 +55,9 @@ jobs:
       - name: Select DCM projects to deploy
         id: select
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_PROJECTS: ${{ inputs.projects }}
-          BEFORE_SHA: ${{ github.event.before }}
           AFTER_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -66,10 +68,21 @@ jobs:
             else
               CANDIDATES=$(echo "$INPUT_PROJECTS" | tr ' ' '\n')
             fi
-          elif [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
-            CANDIDATES="$ALL"
           else
-            CANDIDATES=$(git diff --name-only "$BEFORE_SHA" "$AFTER_SHA" -- dcm/ | cut -d/ -f2 | sort -u)
+            # Diff from the last SUCCESSFUL push deployment, not from the previous push:
+            # a concurrency group keeps only one pending run, so a queued run can be
+            # cancelled (or a run can fail); its changes must be deployed by the next run.
+            # Same reference as "Prepare weekly release" (last develop commit deployed OK).
+            LAST_OK=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow dcm_deploy_staging.yml \
+                        --branch develop --event push --status success --limit 1 \
+                        --json headSha --jq '.[0].headSha // ""')
+            if [ -n "$LAST_OK" ] && git merge-base --is-ancestor "$LAST_OK" "$AFTER_SHA" 2>/dev/null; then
+              echo "Changes since the last successful STAGING deployment: ${LAST_OK}"
+              CANDIDATES=$(git diff --name-only "$LAST_OK" "$AFTER_SHA" -- dcm/ | cut -d/ -f2 | sort -u)
+            else
+              echo "No usable successful STAGING deployment found: every project is deployed."
+              CANDIDATES="$ALL"
+            fi
           fi
 
           # Apply the deployment order, keep only real DCM projects

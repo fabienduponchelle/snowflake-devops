@@ -5,14 +5,23 @@
 # DCM_PROD environment. DROP operations are blocked unless the PR has the
 # "allow-drops" label. The RESULT job is the required status check for main.
 # Triggers:
-#   - pull_request: PRs opened by people (hotfixes)
+#   - pull_request_target: PRs opened by people (hotfixes)
 #   - workflow_dispatch: promotion PRs opened by the "Prepare weekly release"
-#     workflow (PRs created by GitHub Actions do not trigger pull_request events)
+#     workflow (PRs created by GitHub Actions do not trigger pull_request events).
+#     Must be run from main ("Use workflow from: main").
+#
+# SECURITY: pull_request_target, not pull_request.
+#   - This workflow file is read from main (released code), never from the PR:
+#     the DCM_PROD approval always approves this reviewed workflow.
+#   - The run ref is main, so the DCM_PROD environment can be restricted to main.
+#   - Only the DCM definitions of the PR are checked out (data, never executed
+#     on the runner); the Snowflake account of the manifests is checked first.
+#   - PRs from forks are not planned.
 # =============================================================================
 name: "DCM - Plan PROD (PR to main)"
 
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, synchronize, reopened, labeled, unlabeled]
     branches: ["main"]
   workflow_dispatch:
@@ -31,10 +40,13 @@ concurrency:
 env:
   # Dependencies first. Projects not listed come last.
   DEPLOY_ORDER: "master_data sales"
+  PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
 
 jobs:
   PREPARE:
     name: "List DCM projects and drop policy"
+    # PRs from forks are not planned (no Snowflake credentials for outside code).
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -43,8 +55,26 @@ jobs:
       projects: ${{ steps.select.outputs.projects }}
       allow_drops: ${{ steps.drops.outputs.allow_drops }}
     steps:
-      - name: Checkout repository
+      - name: Check the run ref and the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Run this workflow from main (Use workflow from: main), not from ${GITHUB_REF}."
+            exit 1
+          fi
+          PR_JSON=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json baseRefName,isCrossRepository)
+          if [ "$(echo "$PR_JSON" | jq -r .baseRefName)" != "main" ] || [ "$(echo "$PR_JSON" | jq -r .isCrossRepository)" = "true" ]; then
+            echo "::error::PR #${PR_NUMBER} must target main and come from this repository."
+            exit 1
+          fi
+
+      - name: Checkout the PR merge result
         uses: actions/checkout@v5
+        with:
+          ref: refs/pull/${{ env.PR_NUMBER }}/merge
+          persist-credentials: false
 
       - name: List all DCM projects (PROD always gets a full plan)
         id: select
@@ -66,7 +96,6 @@ jobs:
         id: drops
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
         run: |
           set -euo pipefail
           LABELS=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json labels --jq '[.labels[].name] | join(",")')
@@ -88,8 +117,29 @@ jobs:
       matrix:
         project: ${{ fromJson(needs.PREPARE.outputs.projects) }}
     steps:
-      - name: Checkout repository
+      - name: Checkout the PR merge result
         uses: actions/checkout@v5
+        with:
+          ref: refs/pull/${{ env.PR_NUMBER }}/merge
+          persist-credentials: false
+
+      # The manifest comes from the PR: never send the OIDC token to another Snowflake account.
+      - name: Check the Snowflake account of the manifest
+        env:
+          MANIFEST: dcm/${{ matrix.project }}/manifest.yml
+          EXPECTED_ACCOUNT: ${{ vars.SNOWFLAKE_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          if [ -z "$EXPECTED_ACCOUNT" ]; then
+            echo "::error::Repository variable SNOWFLAKE_ACCOUNT is not set."
+            exit 1
+          fi
+          ACCOUNTS=$(yq -r '.targets[].account_identifier' "$MANIFEST" | sort -u)
+          if [ "$ACCOUNTS" != "$EXPECTED_ACCOUNT" ]; then
+            echo "::error::$MANIFEST must target the account $EXPECTED_ACCOUNT only (found: $(echo $ACCOUNTS))."
+            exit 1
+          fi
+          echo "Account checked: $EXPECTED_ACCOUNT"
 
       - name: DCM plan against PROD
         id: plan
@@ -132,6 +182,10 @@ jobs:
           PLAN_RESULT: ${{ needs.PLAN.result }}
         run: |
           echo "Prepare: $PREPARE_RESULT | Plan: $PLAN_RESULT"
+          if [ "$PREPARE_RESULT" = "skipped" ]; then
+            echo "::error::PRs from forks are not planned: push the branch to this repository."
+            exit 1
+          fi
           if [ "$PREPARE_RESULT" != "success" ] || [ "$PLAN_RESULT" != "success" ]; then
             echo "::error::PROD plan failed, was not approved, or contains unapproved DROP operations."
             exit 1
