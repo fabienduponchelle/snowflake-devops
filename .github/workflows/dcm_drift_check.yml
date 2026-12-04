@@ -1,0 +1,161 @@
+# =============================================================================
+# DCM - Drift check (weekly control plan)
+# Full plan of every DCM project:
+#   STAGING vs develop, PROD vs main (PROD requires the usual approval).
+# An empty plan means the environment matches its branch. Any planned change
+# means something was modified outside the CI (drift): the job fails and an
+# issue labelled "drift" is opened.
+# Each job first waits until no deployment of its environment is running
+# (a plan taken during a deployment would report a false drift).
+# Trigger: every Monday morning, or manual.
+# =============================================================================
+name: "DCM - Drift check (weekly control plan)"
+
+on:
+  # schedule: commented for the test => should be enabled in production
+  # (cron is in UTC; this example = Monday 06:20 UTC).
+  # schedule:
+  #   - cron: "20 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dcm-drift-check
+  cancel-in-progress: false
+
+env:
+  DEPLOY_ORDER: "master_data sales"
+
+jobs:
+  PREPARE:
+    name: "List DCM projects"
+    runs-on: ubuntu-latest
+    outputs:
+      projects: ${{ steps.select.outputs.projects }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: List all DCM projects
+        id: select
+        run: |
+          set -euo pipefail
+          ALL=$(find dcm -mindepth 2 -maxdepth 2 -name manifest.yml | cut -d/ -f2 | sort -u)
+          ORDERED=()
+          for p in $DEPLOY_ORDER; do
+            if echo "$ALL" | grep -qx "$p"; then ORDERED+=("$p"); fi
+          done
+          for p in $ALL; do
+            if ! printf '%s\n' "${ORDERED[@]}" | grep -qx "$p"; then ORDERED+=("$p"); fi
+          done
+          JSON=$(printf '%s\n' "${ORDERED[@]}" | jq -R . | jq -s -c .)
+          echo "projects=$JSON" >> "$GITHUB_OUTPUT"
+
+  DRIFT:
+    name: "Drift ${{ matrix.project }} on ${{ matrix.target }}"
+    needs: PREPARE
+    runs-on: ubuntu-latest
+    environment: ${{ matrix.target }}    # DCM_PROD requires approval
+    permissions:
+      id-token: write                    # OIDC token for Snowflake
+      contents: read
+      actions: read                      # list the deployment runs of this environment
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ${{ fromJson(needs.PREPARE.outputs.projects) }}
+        target: [DCM_STAGING, DCM_PROD]
+    steps:
+      # A plan taken during a deployment of the same environment reports a false drift.
+      # The concurrency group of the deployment workflows is NOT reused here: a concurrency
+      # group keeps only one pending run, so a queued drift check would cancel a pending
+      # deployment (a merged change would then never be deployed). Wait instead.
+      - name: Wait for running deployments on this environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOY_WORKFLOW: ${{ matrix.target == 'DCM_PROD' && 'dcm_deploy_prod.yml' || 'dcm_deploy_staging.yml' }}
+          MAX_WAIT_SECONDS: "3600"
+        run: |
+          set -euo pipefail
+          WAITED=0
+          while true; do
+            ACTIVE=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$DEPLOY_WORKFLOW" --limit 20 \
+                       --json status --jq '[.[] | select(.status != "completed")] | length')
+            if [ "$ACTIVE" -eq 0 ]; then
+              echo "No running deployment ($DEPLOY_WORKFLOW)."
+              break
+            fi
+            if [ "$WAITED" -ge "$MAX_WAIT_SECONDS" ]; then
+              echo "::error::$DEPLOY_WORKFLOW still running after ${MAX_WAIT_SECONDS}s: drift check not run (not a drift)."
+              exit 1
+            fi
+            echo "$ACTIVE run(s) of $DEPLOY_WORKFLOW not completed: waiting..."
+            sleep 30
+            WAITED=$((WAITED + 30))
+          done
+
+      - name: Checkout the branch deployed on this environment
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.target == 'DCM_PROD' && 'main' || 'develop' }}
+
+      - name: Full DCM plan
+        id: plan
+        uses: snowflakedb/snowflake-actions/dcm/plan@v3
+        with:
+          target: ${{ matrix.target }}
+          project-path: dcm/${{ matrix.project }}/
+          comment-on-pr: "false"
+
+      - name: The plan must be empty
+        env:
+          PLAN_FILE: ${{ steps.plan.outputs.plan-file }}
+          TARGET: ${{ matrix.target }}
+          PROJECT: ${{ matrix.project }}
+        run: |
+          set -euo pipefail
+          COUNT=$(jq '.changeset | length' "$PLAN_FILE")
+          if [ "$COUNT" -eq 0 ]; then
+            echo "✅ ${PROJECT} on ${TARGET}: no drift."
+            echo "### ✅ ${PROJECT} on ${TARGET}: no drift" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "Planned changes (environment differs from its branch):"
+          jq -r '.changeset[] | "  - \(.type) \(.object_id.domain) \(.object_id.fqn)"' "$PLAN_FILE"
+          echo "### ❌ ${PROJECT} on ${TARGET}: ${COUNT} drifted object(s)" >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::Drift detected on ${TARGET} for ${PROJECT}: ${COUNT} object(s)."
+          exit 1
+
+  REPORT:
+    name: "Open an issue on drift or failure"
+    needs: DRIFT
+    if: always() && needs.DRIFT.result != 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the drift issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DRIFT_RESULT: ${{ needs.DRIFT.result }}
+        run: |
+          set -euo pipefail
+          gh label create drift --repo "$GITHUB_REPOSITORY" --color B60205 \
+            --description "Environment differs from its branch" --force
+          TITLE="DCM drift check failed ($(date -u +%Y-%m-%d))"
+          BODY="The weekly DCM control plan did not pass (result: ${DRIFT_RESULT}).
+
+          - Run: ${RUN_URL}
+          - Open the failed jobs to see which objects differ.
+          - Fix: either bring the change into the code (PR), or redeploy the branch to remove it.
+          - A failure without drift (connection, approval not given...) is also reported here."
+          EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --label drift --state open \
+                       --json number --jq '.[0].number // ""')
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body "$BODY"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --label drift --body "$BODY"
+          fi

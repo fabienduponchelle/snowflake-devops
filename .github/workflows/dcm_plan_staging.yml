@@ -5,11 +5,22 @@
 # PR comment, and block DROP operations unless the PR has the "allow-drops"
 # label. The RESULT job is the required status check for develop.
 # Based on Snowflake-Labs sample "DCM 2) Test PR to main".
+#
+# SECURITY: pull_request_target, not pull_request.
+#   - This workflow file is read from develop (reviewed code), never from the PR:
+#     a PR cannot change what runs with the DCM_STAGING credentials.
+#   - The run ref is develop, so the DCM_STAGING environment can be restricted
+#     to the develop branch (a feature branch cannot use it).
+#   - Only the DCM definitions of the PR are checked out (data, never executed
+#     on the runner); the Snowflake account of the manifests is checked first.
+#   - PRs from forks are not planned.
+#   - Consequence: a workflow change made in a PR is not exercised by this plan;
+#     it applies once merged into develop.
 # =============================================================================
 name: "DCM - Plan STAGING (PR to develop)"
 
 on:
-  pull_request:
+  pull_request_target:
     # labeled/unlabeled: adding or removing "allow-drops" re-evaluates the plan
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
     branches: ["develop"]
@@ -25,14 +36,18 @@ concurrency:
 jobs:
   DETECT:
     name: "Detect changed DCM projects"
+    # PRs from forks are not planned (no Snowflake credentials for outside code).
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     outputs:
       projects: ${{ steps.detect.outputs.projects }}
     steps:
-      - name: Checkout repository (full history for diff)
+      - name: Checkout the PR merge result (full history for diff)
         uses: actions/checkout@v5
         with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
           fetch-depth: 0
+          persist-credentials: false
 
       - name: List DCM projects changed by this PR
         id: detect
@@ -72,8 +87,29 @@ jobs:
       matrix:
         project: ${{ fromJson(needs.DETECT.outputs.projects) }}
     steps:
-      - name: Checkout repository
+      - name: Checkout the PR merge result
         uses: actions/checkout@v5
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          persist-credentials: false
+
+      # The manifest comes from the PR: never send the OIDC token to another Snowflake account.
+      - name: Check the Snowflake account of the manifest
+        env:
+          MANIFEST: dcm/${{ matrix.project }}/manifest.yml
+          EXPECTED_ACCOUNT: ${{ vars.SNOWFLAKE_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          if [ -z "$EXPECTED_ACCOUNT" ]; then
+            echo "::error::Repository variable SNOWFLAKE_ACCOUNT is not set."
+            exit 1
+          fi
+          ACCOUNTS=$(yq -r '.targets[].account_identifier' "$MANIFEST" | sort -u)
+          if [ "$ACCOUNTS" != "$EXPECTED_ACCOUNT" ]; then
+            echo "::error::$MANIFEST must target the account $EXPECTED_ACCOUNT only (found: $(echo $ACCOUNTS))."
+            exit 1
+          fi
+          echo "Account checked: $EXPECTED_ACCOUNT"
 
       - name: DCM plan against STAGING
         id: plan
@@ -118,6 +154,10 @@ jobs:
           PROJECTS: ${{ needs.DETECT.outputs.projects }}
         run: |
           echo "Detect: $DETECT_RESULT | Plan: $PLAN_RESULT | Projects: $PROJECTS"
+          if [ "$DETECT_RESULT" = "skipped" ]; then
+            echo "::error::PRs from forks are not planned: push the branch to this repository."
+            exit 1
+          fi
           if [ "$DETECT_RESULT" != "success" ]; then
             echo "::error::Project detection failed."
             exit 1
