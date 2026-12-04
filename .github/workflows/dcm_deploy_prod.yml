@@ -1,8 +1,11 @@
 # =============================================================================
 # DCM - Deploy PROD (push to main)
 # After a merge into main (weekly promotion or hotfix): full deploy of every
-# DCM project to DCM_PROD, one at a time, in dependency order. Every job
-# requires an approval of the DCM_PROD environment.
+# DCM project to DCM_PROD, plus the centralized targets (platform
+# DCM_CENTRALIZED, governance DCM_GOV), one at a time, in dependency order.
+# Every job requires an approval of its environment (DCM_PROD,
+# DCM_PLATFORM_PROD, DCM_CENTRALIZED).
+# Project list, order and GitHub environment: .github/scripts/dcm_matrix.sh
 # DROP operations are blocked unless the merged PR has the "allow-drops" label.
 # Then a version tag and a GitHub release are created:
 #   promote/2026.49 -> v2026.49
@@ -32,10 +35,6 @@ concurrency:
   group: dcm-deploy-prod
   cancel-in-progress: false
 
-env:
-  # Dependencies first. Projects not listed come last.
-  DEPLOY_ORDER: "master_data sales"
-
 jobs:
   PREPARE:
     name: "Projects, drop policy and release tag"
@@ -44,7 +43,7 @@ jobs:
       contents: read
       pull-requests: read    # read the merged PR (labels, branch, body)
     outputs:
-      projects: ${{ steps.select.outputs.projects }}
+      matrix: ${{ steps.select.outputs.matrix }}
       allow_drops: ${{ steps.release.outputs.allow_drops }}
       tag: ${{ steps.release.outputs.tag }}
       kind: ${{ steps.release.outputs.kind }}
@@ -55,21 +54,13 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: List all DCM projects (PROD always gets a full deploy)
+      - name: List every DCM project and target (PROD always gets a full deploy)
         id: select
         run: |
           set -euo pipefail
-          ALL=$(find dcm -mindepth 2 -maxdepth 2 -name manifest.yml | cut -d/ -f2 | sort -u)
-          ORDERED=()
-          for p in $DEPLOY_ORDER; do
-            if echo "$ALL" | grep -qx "$p"; then ORDERED+=("$p"); fi
-          done
-          for p in $ALL; do
-            if ! printf '%s\n' "${ORDERED[@]}" | grep -qx "$p"; then ORDERED+=("$p"); fi
-          done
-          JSON=$(printf '%s\n' "${ORDERED[@]}" | jq -R . | jq -s -c .)
-          echo "Projects (in order): $JSON"
-          echo "projects=$JSON" >> "$GITHUB_OUTPUT"
+          MATRIX=$(.github/scripts/dcm_matrix.sh prod)
+          echo "Deployments (in order): $MATRIX"
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
 
       - name: Read merged PR and compute release tag
         id: release
@@ -124,10 +115,10 @@ jobs:
           { echo "allow_drops=${ALLOW}"; echo "tag=${TAG}"; echo "kind=${KIND}"; echo "pr_number=${PR_NUMBER}"; } >> "$GITHUB_OUTPUT"
 
   DEPLOY:
-    name: "Deploy ${{ matrix.project }} to DCM_PROD"
+    name: "Deploy ${{ matrix.project }} to ${{ matrix.target }}"
     needs: PREPARE
     runs-on: ubuntu-latest
-    environment: DCM_PROD           # requires approval
+    environment: ${{ matrix.environment }}   # requires approval
     permissions:
       id-token: write               # OIDC token for Snowflake
       contents: read
@@ -136,24 +127,24 @@ jobs:
       max-parallel: 1               # one project at a time, in the order given
       fail-fast: true               # if a project fails, the next ones are cancelled
       matrix:
-        project: ${{ fromJson(needs.PREPARE.outputs.projects) }}
+        include: ${{ fromJson(needs.PREPARE.outputs.matrix) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
 
       # Fresh full plan at deploy time (required by the deploy action).
-      - name: DCM plan against PROD
+      - name: DCM plan
         uses: snowflakedb/snowflake-actions/dcm/plan@v3
         with:
-          target: DCM_PROD
-          project-path: dcm/${{ matrix.project }}/
+          target: ${{ matrix.target }}
+          project-path: ${{ matrix.path }}
           comment-on-pr: "false"
 
-      - name: DCM deploy to PROD
+      - name: DCM deploy
         uses: snowflakedb/snowflake-actions/dcm/deploy@v3
         with:
-          target: DCM_PROD
-          project-path: dcm/${{ matrix.project }}/
+          target: ${{ matrix.target }}
+          project-path: ${{ matrix.path }}
           allow-drops: ${{ needs.PREPARE.outputs.allow_drops }}
           comment-on-pr: "true"
 

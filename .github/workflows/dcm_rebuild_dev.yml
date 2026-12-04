@@ -3,17 +3,23 @@
 # The "dev" branch is generated, never edited by hand and never merged anywhere:
 #   dev = develop + every open PR labelled "deploy-dev" (merged in PR number order)
 # On conflict: the PR is commented, dev and the DEV environment are left unchanged.
-# Then the DCM projects that differ between the last successfully deployed dev
-# (tag "dev-deployed") and the new dev branch are deployed to DCM_DEV, one at a
-# time, in dependency order; a failed deployment is caught up by the next run.
+# Then, one at a time, in dependency order (.github/scripts/dcm_matrix.sh):
+#   1. Privileged projects (platform), from develop (reviewed code only), on a
+#      push to develop or a manual run: DCM_DEV with the DCM_PLATFORM_DEV identity.
+#      Never from dev: an unreviewed PR never gets account-level privileges.
+#   2. Standard projects, from dev: those that differ between the last
+#      successfully deployed dev (tag "dev-deployed") and the new dev branch;
+#      a failed deployment is caught up by the next run.
 # DROP operations are allowed in DEV (removing a feature must remove its objects).
 #
 # SECURITY: pull_request_target, not pull_request.
-#   - This workflow file is read from the PR base branch (develop or main,
-#     reviewed code), never from the PR: a PR cannot change what runs with the
-#     DCM_DEV credentials. The run ref is develop or main, so the DCM_DEV
-#     environment can be restricted to these branches.
-#   - The rebuild only merges branches (git), it never executes PR code.
+#   - This workflow file and the scripts are read from the PR base branch
+#     (develop or main, reviewed code), never from the PR: a PR cannot change
+#     what runs with the credentials. The run ref is develop or main, so the DEV
+#     environments can be restricted to these branches.
+#   - The rebuild only merges branches (git); the scripts are copied from the
+#     base branch BEFORE dev is rebuilt, and the deployed content is checked out
+#     in src/ as data, never executed.
 #   - The dev content is not reviewed: the Snowflake account of the manifests
 #     is checked before each deployment.
 # =============================================================================
@@ -42,8 +48,6 @@ env:
   DEV_LABEL: deploy-dev
   # Moving tag on the dev commit last deployed successfully to DEV (never a v* tag)
   DEPLOYED_TAG: dev-deployed
-  # Deployment order: dependencies first. Projects not listed are deployed last.
-  DEPLOY_ORDER: "master_data sales"
 
 jobs:
   REBUILD:
@@ -55,7 +59,7 @@ jobs:
       contents: write        # force-push the dev branch
       pull-requests: write   # list labelled PRs, comment on conflicts
     outputs:
-      projects: ${{ steps.rebuild.outputs.projects }}
+      matrix: ${{ steps.rebuild.outputs.matrix }}
       dev_sha: ${{ steps.rebuild.outputs.dev_sha }}
     steps:
       - name: Checkout repository (full history)
@@ -63,18 +67,24 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Keep the trusted scripts of the base branch
+        run: cp -r .github/scripts "$RUNNER_TEMP/scripts"
+
       - name: Rebuild dev = develop + PRs labelled deploy-dev
         id: rebuild
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
+          MATRIX_SH="$RUNNER_TEMP/scripts/dcm_matrix.sh"
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           # --tags --force: also fetch the moving tag DEPLOYED_TAG (it may point to a former dev commit)
           git fetch origin --prune --tags --force
 
           OLD_DEV=$(git rev-parse -q --verify "origin/${DEV_BRANCH}" || echo "")
+          DEVELOP_SHA=$(git rev-parse "origin/${BASE_BRANCH}")
           git checkout -B "$DEV_BRANCH" "origin/${BASE_BRANCH}"
 
           # Open PRs with the label, same repository only, oldest first
@@ -108,44 +118,44 @@ jobs:
             NEW_DEV=$(git rev-parse HEAD)
           fi
 
-          # Projects to deploy: those that differ from the LAST SUCCESSFUL DEV deployment
-          # (tag DEPLOYED_TAG, moved by the MARK job), not from the previous dev branch:
-          # a failed or cancelled deployment is caught up by the next run.
-          ALL=$(find dcm -mindepth 2 -maxdepth 2 -name manifest.yml | cut -d/ -f2 | sort -u)
+          # 1. Privileged projects: from develop only, on a push to develop or a manual run
+          #    (always planned + deployed: an empty plan deploys nothing)
+          PRIVILEGED='[]'
+          if [ "$EVENT_NAME" != "pull_request_target" ]; then
+            git worktree add --detach "$RUNNER_TEMP/develop_tree" "$DEVELOP_SHA" > /dev/null
+            PRIVILEGED=$("$MATRIX_SH" --root "$RUNNER_TEMP/develop_tree" dev-privileged \
+                           | jq -c --arg ref "$DEVELOP_SHA" 'map(. + {ref: $ref})')
+          fi
+
+          # 2. Standard projects: those that differ from the LAST SUCCESSFUL DEV deployment
+          #    (tag DEPLOYED_TAG, moved by the MARK job), not from the previous dev branch:
+          #    a failed or cancelled deployment is caught up by the next run.
           DEPLOYED=$(git rev-parse -q --verify "refs/tags/${DEPLOYED_TAG}^{commit}" || echo "")
           if [ -z "$DEPLOYED" ]; then
             echo "No ${DEPLOYED_TAG} tag: every project is deployed."
-            CANDIDATES="$ALL"
+            STANDARD=$("$MATRIX_SH" --root . dev)
           else
             echo "Changes since the last successful DEV deployment: ${DEPLOYED}"
-            CANDIDATES=$(git diff --name-only "$DEPLOYED" "$NEW_DEV" -- dcm/ | cut -d/ -f2 | sort -u)
-          fi
-          ORDERED=()
-          for p in $DEPLOY_ORDER; do
-            if echo "$CANDIDATES" | grep -qx "$p" && [ -f "dcm/$p/manifest.yml" ]; then
-              ORDERED+=("$p")
+            CANDIDATES=$(git diff --name-only "$DEPLOYED" "$NEW_DEV" | cut -d/ -f1 | sort -u | tr '\n' ' ')
+            if [ -z "${CANDIDATES// /}" ]; then
+              STANDARD='[]'
+            else
+              STANDARD=$("$MATRIX_SH" --root . dev $CANDIDATES)
             fi
-          done
-          for p in $CANDIDATES; do
-            if [ -f "dcm/$p/manifest.yml" ] && ! printf '%s\n' "${ORDERED[@]}" | grep -qx "$p"; then
-              ORDERED+=("$p")
-            fi
-          done
-          if [ ${#ORDERED[@]} -eq 0 ]; then
-            JSON='[]'
-          else
-            JSON=$(printf '%s\n' "${ORDERED[@]}" | jq -R . | jq -s -c .)
           fi
-          echo "Projects to deploy to DEV (in order): $JSON"
-          echo "projects=$JSON" >> "$GITHUB_OUTPUT"
+          STANDARD=$(echo "$STANDARD" | jq -c --arg ref "$NEW_DEV" 'map(. + {ref: $ref})')
+
+          MATRIX=$(jq -c -n --argjson a "$PRIVILEGED" --argjson b "$STANDARD" '$a + $b')
+          echo "Deployments to DEV (in order): $MATRIX"
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
           echo "dev_sha=${NEW_DEV}" >> "$GITHUB_OUTPUT"
 
   DEPLOY:
-    name: "Deploy ${{ matrix.project }} to DCM_DEV"
+    name: "Deploy ${{ matrix.project }} to ${{ matrix.target }}"
     needs: REBUILD
-    if: needs.REBUILD.outputs.projects != '[]' && needs.REBUILD.outputs.projects != ''
+    if: needs.REBUILD.outputs.matrix != '[]' && needs.REBUILD.outputs.matrix != ''
     runs-on: ubuntu-latest
-    environment: DCM_DEV
+    environment: ${{ matrix.environment }}
     permissions:
       id-token: write        # OIDC token for Snowflake
       contents: read
@@ -153,46 +163,41 @@ jobs:
       max-parallel: 1        # one project at a time, in the order given
       fail-fast: true
       matrix:
-        project: ${{ fromJson(needs.REBUILD.outputs.projects) }}
+        include: ${{ fromJson(needs.REBUILD.outputs.matrix) }}
     steps:
-      - name: Checkout the rebuilt dev branch
+      - name: Checkout the base branch (trusted scripts)
         uses: actions/checkout@v5
         with:
-          ref: ${{ needs.REBUILD.outputs.dev_sha }}
+          persist-credentials: false
+
+      - name: Checkout the content to deploy in src/ (data only)
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.ref }}
+          path: src
           persist-credentials: false
 
       # dev holds unreviewed PRs: never send the OIDC token to another Snowflake account.
       - name: Check the Snowflake account of the manifest
         env:
-          MANIFEST: dcm/${{ matrix.project }}/manifest.yml
           EXPECTED_ACCOUNT: ${{ vars.SNOWFLAKE_ACCOUNT }}
-        run: |
-          set -euo pipefail
-          if [ -z "$EXPECTED_ACCOUNT" ]; then
-            echo "::error::Repository variable SNOWFLAKE_ACCOUNT is not set."
-            exit 1
-          fi
-          ACCOUNTS=$(yq -r '.targets[].account_identifier' "$MANIFEST" | sort -u)
-          if [ "$ACCOUNTS" != "$EXPECTED_ACCOUNT" ]; then
-            echo "::error::$MANIFEST must target the account $EXPECTED_ACCOUNT only (found: $(echo $ACCOUNTS))."
-            exit 1
-          fi
-          echo "Account checked: $EXPECTED_ACCOUNT"
+        run: .github/scripts/check_manifest_account.sh "src/${{ matrix.path }}manifest.yml"
 
-      - name: DCM plan against DEV
+      - name: DCM plan
         uses: snowflakedb/snowflake-actions/dcm/plan@v3
         with:
-          target: DCM_DEV
-          project-path: dcm/${{ matrix.project }}/
+          target: ${{ matrix.target }}
+          project-path: src/${{ matrix.path }}
           comment-on-pr: "false"
 
-      - name: DCM deploy to DEV
+      - name: DCM deploy
         uses: snowflakedb/snowflake-actions/dcm/deploy@v3
         with:
-          target: DCM_DEV
-          project-path: dcm/${{ matrix.project }}/
+          target: ${{ matrix.target }}
+          project-path: src/${{ matrix.path }}
           allow-drops: "true"    # DEV only: removing a feature must drop its objects
           comment-on-pr: "false"
+
   MARK:
     name: "Mark dev as deployed"
     needs: [REBUILD, DEPLOY]

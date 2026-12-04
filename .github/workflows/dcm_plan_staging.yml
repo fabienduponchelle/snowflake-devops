@@ -4,15 +4,17 @@
 # run "snow dcm plan" against DCM_STAGING for each of them, post the plan as a
 # PR comment, and block DROP operations unless the PR has the "allow-drops"
 # label. The RESULT job is the required status check for develop.
+# Project list, order and GitHub environment: .github/scripts/dcm_matrix.sh
+# (platform -> DCM_PLATFORM_STAGING; governance has no STAGING target: planned
+# on PRs to main only).
 # Based on Snowflake-Labs sample "DCM 2) Test PR to main".
 #
 # SECURITY: pull_request_target, not pull_request.
-#   - This workflow file is read from develop (reviewed code), never from the PR:
-#     a PR cannot change what runs with the DCM_STAGING credentials.
-#   - The run ref is develop, so the DCM_STAGING environment can be restricted
-#     to the develop branch (a feature branch cannot use it).
-#   - Only the DCM definitions of the PR are checked out (data, never executed
-#     on the runner); the Snowflake account of the manifests is checked first.
+#   - This workflow file and the scripts are read from develop (reviewed code),
+#     never from the PR: a PR cannot change what runs with the credentials.
+#   - The run ref is develop, so the environments can be restricted to develop.
+#   - The PR merge result is checked out in pr/ as data (DCM definitions),
+#     never executed; the Snowflake account of the manifests is checked first.
 #   - PRs from forks are not planned.
 #   - Consequence: a workflow change made in a PR is not exercised by this plan;
 #     it applies once merged into develop.
@@ -40,12 +42,18 @@ jobs:
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     outputs:
-      projects: ${{ steps.detect.outputs.projects }}
+      matrix: ${{ steps.detect.outputs.matrix }}
     steps:
-      - name: Checkout the PR merge result (full history for diff)
+      - name: Checkout develop (trusted scripts)
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Checkout the PR merge result in pr/ (data only, full history for diff)
         uses: actions/checkout@v5
         with:
           ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          path: pr
           fetch-depth: 0
           persist-credentials: false
 
@@ -55,29 +63,22 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          # Top-level folders under dcm/ touched by the PR
-          CHANGED=$(git diff --name-only "origin/${BASE_REF}...HEAD" -- dcm/ | cut -d/ -f2 | sort -u)
-          PROJECTS=()
-          for p in $CHANGED; do
-            # Keep only real DCM projects (folder with a manifest.yml)
-            if [ -f "dcm/$p/manifest.yml" ]; then
-              PROJECTS+=("$p")
-            fi
-          done
-          if [ ${#PROJECTS[@]} -eq 0 ]; then
-            JSON='[]'
+          # Top-level folders touched by the PR (= project names)
+          CHANGED=$(git -C pr diff --name-only "origin/${BASE_REF}...HEAD" | cut -d/ -f1 | sort -u | tr '\n' ' ')
+          if [ -z "${CHANGED// /}" ]; then
+            MATRIX='[]'
           else
-            JSON=$(printf '%s\n' "${PROJECTS[@]}" | jq -R . | jq -s -c .)
+            MATRIX=$(.github/scripts/dcm_matrix.sh --root pr staging $CHANGED)
           fi
-          echo "Changed DCM projects: $JSON"
-          echo "projects=$JSON" >> "$GITHUB_OUTPUT"
+          echo "Plans (in order): $MATRIX"
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
 
   PLAN:
-    name: "Plan ${{ matrix.project }} on DCM_STAGING"
+    name: "Plan ${{ matrix.project }} on ${{ matrix.target }}"
     needs: DETECT
-    if: needs.DETECT.outputs.projects != '[]'
+    if: needs.DETECT.outputs.matrix != '[]'
     runs-on: ubuntu-latest
-    environment: DCM_STAGING
+    environment: ${{ matrix.environment }}
     permissions:
       id-token: write        # OIDC token for Snowflake
       contents: read
@@ -85,38 +86,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: ${{ fromJson(needs.DETECT.outputs.projects) }}
+        include: ${{ fromJson(needs.DETECT.outputs.matrix) }}
     steps:
-      - name: Checkout the PR merge result
+      - name: Checkout develop (trusted scripts)
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Checkout the PR merge result in pr/ (data only)
         uses: actions/checkout@v5
         with:
           ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          path: pr
           persist-credentials: false
 
       # The manifest comes from the PR: never send the OIDC token to another Snowflake account.
       - name: Check the Snowflake account of the manifest
         env:
-          MANIFEST: dcm/${{ matrix.project }}/manifest.yml
           EXPECTED_ACCOUNT: ${{ vars.SNOWFLAKE_ACCOUNT }}
-        run: |
-          set -euo pipefail
-          if [ -z "$EXPECTED_ACCOUNT" ]; then
-            echo "::error::Repository variable SNOWFLAKE_ACCOUNT is not set."
-            exit 1
-          fi
-          ACCOUNTS=$(yq -r '.targets[].account_identifier' "$MANIFEST" | sort -u)
-          if [ "$ACCOUNTS" != "$EXPECTED_ACCOUNT" ]; then
-            echo "::error::$MANIFEST must target the account $EXPECTED_ACCOUNT only (found: $(echo $ACCOUNTS))."
-            exit 1
-          fi
-          echo "Account checked: $EXPECTED_ACCOUNT"
+        run: .github/scripts/check_manifest_account.sh "pr/${{ matrix.path }}manifest.yml"
 
-      - name: DCM plan against STAGING
+      - name: DCM plan
         id: plan
         uses: snowflakedb/snowflake-actions/dcm/plan@v3
         with:
-          target: DCM_STAGING
-          project-path: dcm/${{ matrix.project }}/
+          target: ${{ matrix.target }}
+          project-path: pr/${{ matrix.path }}
           comment-on-pr: "true"
 
       # Same rule as the Snowflake deploy action, but enforced before merge.
@@ -151,9 +146,9 @@ jobs:
         env:
           DETECT_RESULT: ${{ needs.DETECT.result }}
           PLAN_RESULT: ${{ needs.PLAN.result }}
-          PROJECTS: ${{ needs.DETECT.outputs.projects }}
+          MATRIX: ${{ needs.DETECT.outputs.matrix }}
         run: |
-          echo "Detect: $DETECT_RESULT | Plan: $PLAN_RESULT | Projects: $PROJECTS"
+          echo "Detect: $DETECT_RESULT | Plan: $PLAN_RESULT | Plans: $MATRIX"
           if [ "$DETECT_RESULT" = "skipped" ]; then
             echo "::error::PRs from forks are not planned: push the branch to this repository."
             exit 1

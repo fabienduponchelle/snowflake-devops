@@ -1,0 +1,34 @@
+manifest_version: 2
+
+type: DCM_PROJECT
+
+#---------------------------------------------
+
+default_target: DCM_GOV
+
+# POC project: mirrors the single (centralized) target of the real governance project.
+# Privileged project: deployed with PROD only (from main), GitHub environment / service user DCM_CENTRALIZED.
+targets:
+  DCM_GOV:
+    account_identifier: CGFAKCZ-WTB72471
+    project_name: DB_DEVOPS.DEPLOYMENT.DCM_DEVOPS_GOVERNANCE
+    project_owner: FR_DEPLOYER_GOVERNANCE
+    templating_config: GOV
+
+#---------------------------------------------
+
+templating:
+
+  # DEFAULT CONFIGURATION ---------------------------------------------
+  defaults:
+    database_name: "DB_GOVERNANCE"
+
+
+
+  configurations:
+
+    # GOV CONFIGURATION ---------------------------------------------
+    GOV:
+      env_name: "GOV"
+      env_label: "GOVERNANCE"
+      env_suffix: ""

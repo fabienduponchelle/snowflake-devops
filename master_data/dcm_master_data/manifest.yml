@@ -33,11 +33,6 @@ templating:
   defaults:
     # Global settings
     database_name: "DB_MASTER_DATA"
-    common_database_name: "DB_COMMON"
-    bronze_database_name: "DB_BRONZE"
-
-    # Account time zone : ⚠️ keep aligned with ALTER ACCOUNT SET TIMEZONE (Admin/Bootstrap/03_ACCOUNTADMIN.sql)
-    account_timezone: "Europe/Paris"
 
 
 
