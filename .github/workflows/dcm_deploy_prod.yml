@@ -170,13 +170,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.PREPARE.outputs.tag }}
+          KIND: ${{ needs.PREPARE.outputs.kind }}
           PR_NUMBER: ${{ needs.PREPARE.outputs.pr_number }}
         run: |
           set -euo pipefail
-          if [ -n "$PR_NUMBER" ]; then
-            gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json body --jq .body > notes.md
-          else
+          if [ -z "$PR_NUMBER" ]; then
             echo "Release ${TAG}" > notes.md
+          elif [ "$KIND" = "hotfix" ]; then
+            # Hotfix PR body is the PR template: build short notes instead
+            PR_TITLE=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json title --jq .title)
+            {
+              echo "## Hotfix ${TAG}"
+              echo ""
+              echo "- ${PR_TITLE} (#${PR_NUMBER})"
+            } > notes.md
+          else
+            # Weekly release: the promotion PR body already holds the release notes
+            gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json body --jq .body > notes.md
           fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "$TAG" --notes-file notes.md
