@@ -4,7 +4,9 @@
 # successful STAGING deployment (not only by this push) to DCM_STAGING,
 # one at a time, in dependency order. DROP operations are blocked unless the
 # merged PR has the "allow-drops" label (or the manual run allows them).
-# Manual run: redeploy selected projects, e.g. after a PROD -> STAGING clone.
+# Project list, order and GitHub environment: .github/scripts/dcm_matrix.sh
+# (platform -> DCM_PLATFORM_STAGING; governance has no STAGING target).
+# Manual run (from develop): redeploy selected projects, e.g. after a PROD -> STAGING clone.
 # Based on Snowflake-Labs sample "DCM 3) Deploy to PROD".
 # =============================================================================
 name: "DCM - Deploy STAGING (push to develop)"
@@ -31,10 +33,6 @@ concurrency:
   group: dcm-deploy-staging
   cancel-in-progress: false
 
-env:
-  # Deployment order: dependencies first. Projects not listed are deployed last.
-  DEPLOY_ORDER: "master_data sales"
-
 jobs:
   PREPARE:
     name: "Select projects and drop policy"
@@ -44,7 +42,7 @@ jobs:
       pull-requests: read    # read the labels of the merged PR
       actions: read          # find the last successful STAGING deployment
     outputs:
-      projects: ${{ steps.select.outputs.projects }}
+      matrix: ${{ steps.select.outputs.matrix }}
       allow_drops: ${{ steps.drops.outputs.allow_drops }}
     steps:
       - name: Checkout repository (full history for diff)
@@ -61,13 +59,9 @@ jobs:
           AFTER_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          ALL=$(find dcm -mindepth 2 -maxdepth 2 -name manifest.yml | cut -d/ -f2 | sort -u)
+          ALL="all"
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            if [ "$INPUT_PROJECTS" = "all" ]; then
-              CANDIDATES="$ALL"
-            else
-              CANDIDATES=$(echo "$INPUT_PROJECTS" | tr ' ' '\n')
-            fi
+            CANDIDATES="$INPUT_PROJECTS"
           else
             # Diff from the last SUCCESSFUL push deployment, not from the previous push:
             # a concurrency group keeps only one pending run, so a queued run can be
@@ -78,33 +72,24 @@ jobs:
                         --json headSha --jq '.[0].headSha // ""')
             if [ -n "$LAST_OK" ] && git merge-base --is-ancestor "$LAST_OK" "$AFTER_SHA" 2>/dev/null; then
               echo "Changes since the last successful STAGING deployment: ${LAST_OK}"
-              CANDIDATES=$(git diff --name-only "$LAST_OK" "$AFTER_SHA" -- dcm/ | cut -d/ -f2 | sort -u)
+              # Top-level folders changed (= project names)
+              CANDIDATES=$(git diff --name-only "$LAST_OK" "$AFTER_SHA" | cut -d/ -f1 | sort -u | tr '\n' ' ')
             else
               echo "No usable successful STAGING deployment found: every project is deployed."
               CANDIDATES="$ALL"
             fi
           fi
 
-          # Apply the deployment order, keep only real DCM projects
-          ORDERED=()
-          for p in $DEPLOY_ORDER; do
-            if echo "$CANDIDATES" | grep -qx "$p" && [ -f "dcm/$p/manifest.yml" ]; then
-              ORDERED+=("$p")
-            fi
-          done
-          for p in $CANDIDATES; do
-            if [ -f "dcm/$p/manifest.yml" ] && ! printf '%s\n' "${ORDERED[@]}" | grep -qx "$p"; then
-              ORDERED+=("$p")
-            fi
-          done
-
-          if [ ${#ORDERED[@]} -eq 0 ]; then
-            JSON='[]'
+          # Order, targets and environments: dcm_matrix.sh (unknown names are ignored)
+          if [ -z "${CANDIDATES// /}" ]; then
+            MATRIX='[]'
+          elif [ "$CANDIDATES" = "all" ]; then
+            MATRIX=$(.github/scripts/dcm_matrix.sh staging)
           else
-            JSON=$(printf '%s\n' "${ORDERED[@]}" | jq -R . | jq -s -c .)
+            MATRIX=$(.github/scripts/dcm_matrix.sh staging $CANDIDATES)
           fi
-          echo "Projects to deploy (in order): $JSON"
-          echo "projects=$JSON" >> "$GITHUB_OUTPUT"
+          echo "Deployments (in order): $MATRIX"
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
 
       - name: Read drop policy (allow-drops label of the merged PR)
         id: drops
@@ -124,11 +109,11 @@ jobs:
           echo "allow_drops=$ALLOW" >> "$GITHUB_OUTPUT"
 
   DEPLOY:
-    name: "Deploy ${{ matrix.project }} to DCM_STAGING"
+    name: "Deploy ${{ matrix.project }} to ${{ matrix.target }}"
     needs: PREPARE
-    if: needs.PREPARE.outputs.projects != '[]'
+    if: needs.PREPARE.outputs.matrix != '[]'
     runs-on: ubuntu-latest
-    environment: DCM_STAGING
+    environment: ${{ matrix.environment }}
     permissions:
       id-token: write        # OIDC token for Snowflake
       contents: read
@@ -137,23 +122,23 @@ jobs:
       max-parallel: 1        # one project at a time, in the order given
       fail-fast: true        # if a project fails, the next ones are cancelled
       matrix:
-        project: ${{ fromJson(needs.PREPARE.outputs.projects) }}
+        include: ${{ fromJson(needs.PREPARE.outputs.matrix) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
 
       # Fresh plan at deploy time (required by the deploy action).
-      - name: DCM plan against STAGING
+      - name: DCM plan
         uses: snowflakedb/snowflake-actions/dcm/plan@v3
         with:
-          target: DCM_STAGING
-          project-path: dcm/${{ matrix.project }}/
+          target: ${{ matrix.target }}
+          project-path: ${{ matrix.path }}
           comment-on-pr: "false"
 
-      - name: DCM deploy to STAGING
+      - name: DCM deploy
         uses: snowflakedb/snowflake-actions/dcm/deploy@v3
         with:
-          target: DCM_STAGING
-          project-path: dcm/${{ matrix.project }}/
+          target: ${{ matrix.target }}
+          project-path: ${{ matrix.path }}
           allow-drops: ${{ needs.PREPARE.outputs.allow_drops }}
           comment-on-pr: "true"

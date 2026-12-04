@@ -9,8 +9,15 @@
 
 # CI/CD, repository rules, scripts: platform team
 /.github/             @fabienduponchelle
-/scripts/             @fabienduponchelle
+
+# Platform projects (account-level privileges): platform team
+/platform/            @fabienduponchelle
+/governance/          @fabienduponchelle
+
+# Shared data layers: data platform team
+/common/              @fabienduponchelle
+/bronze/              @fabienduponchelle
 
 # Data products: each data product team
-/dcm/master_data/     @fabienduponchelle
-/dcm/sales/           @fabienduponchelle
+/master_data/         @fabienduponchelle
+/sales/               @fabienduponchelle

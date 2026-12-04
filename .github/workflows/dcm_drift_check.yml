@@ -1,7 +1,9 @@
 # =============================================================================
 # DCM - Drift check (weekly control plan)
 # Full plan of every DCM project:
-#   STAGING vs develop, PROD vs main (PROD requires the usual approval).
+#   STAGING vs develop, PROD (+ centralized targets) vs main (PROD requires the
+#   usual approval). Projects, targets and environments of each branch:
+#   .github/scripts/dcm_matrix.sh (scopes "staging" on develop, "prod" on main).
 # An empty plan means the environment matches its branch. Any planned change
 # means something was modified outside the CI (drift): the job fails and an
 # issue labelled "drift" is opened.
@@ -25,39 +27,37 @@ concurrency:
   group: dcm-drift-check
   cancel-in-progress: false
 
-env:
-  DEPLOY_ORDER: "master_data sales"
-
 jobs:
   PREPARE:
-    name: "List DCM projects"
+    name: "List DCM projects of develop (STAGING) and main (PROD)"
     runs-on: ubuntu-latest
     outputs:
-      projects: ${{ steps.select.outputs.projects }}
+      matrix: ${{ steps.select.outputs.matrix }}
     steps:
-      - name: Checkout repository
+      - name: Checkout repository (full history)
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
-      - name: List all DCM projects
+      - name: List projects and targets of each deployed branch
         id: select
         run: |
           set -euo pipefail
-          ALL=$(find dcm -mindepth 2 -maxdepth 2 -name manifest.yml | cut -d/ -f2 | sort -u)
-          ORDERED=()
-          for p in $DEPLOY_ORDER; do
-            if echo "$ALL" | grep -qx "$p"; then ORDERED+=("$p"); fi
-          done
-          for p in $ALL; do
-            if ! printf '%s\n' "${ORDERED[@]}" | grep -qx "$p"; then ORDERED+=("$p"); fi
-          done
-          JSON=$(printf '%s\n' "${ORDERED[@]}" | jq -R . | jq -s -c .)
-          echo "projects=$JSON" >> "$GITHUB_OUTPUT"
+          git worktree add --detach "$RUNNER_TEMP/develop_tree" origin/develop > /dev/null
+          git worktree add --detach "$RUNNER_TEMP/main_tree" origin/main > /dev/null
+          STAGING=$(.github/scripts/dcm_matrix.sh --root "$RUNNER_TEMP/develop_tree" staging \
+                      | jq -c 'map(. + {ref: "develop", deploy_workflow: "dcm_deploy_staging.yml"})')
+          PROD=$(.github/scripts/dcm_matrix.sh --root "$RUNNER_TEMP/main_tree" prod \
+                   | jq -c 'map(. + {ref: "main", deploy_workflow: "dcm_deploy_prod.yml"})')
+          MATRIX=$(jq -c -n --argjson a "$STAGING" --argjson b "$PROD" '$a + $b')
+          echo "Drift checks: $MATRIX"
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
 
   DRIFT:
     name: "Drift ${{ matrix.project }} on ${{ matrix.target }}"
     needs: PREPARE
     runs-on: ubuntu-latest
-    environment: ${{ matrix.target }}    # DCM_PROD requires approval
+    environment: ${{ matrix.environment }}   # PROD environments require approval
     permissions:
       id-token: write                    # OIDC token for Snowflake
       contents: read
@@ -65,8 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: ${{ fromJson(needs.PREPARE.outputs.projects) }}
-        target: [DCM_STAGING, DCM_PROD]
+        include: ${{ fromJson(needs.PREPARE.outputs.matrix) }}
     steps:
       # A plan taken during a deployment of the same environment reports a false drift.
       # The concurrency group of the deployment workflows is NOT reused here: a concurrency
@@ -75,7 +74,7 @@ jobs:
       - name: Wait for running deployments on this environment
         env:
           GH_TOKEN: ${{ github.token }}
-          DEPLOY_WORKFLOW: ${{ matrix.target == 'DCM_PROD' && 'dcm_deploy_prod.yml' || 'dcm_deploy_staging.yml' }}
+          DEPLOY_WORKFLOW: ${{ matrix.deploy_workflow }}
           MAX_WAIT_SECONDS: "3600"
         run: |
           set -euo pipefail
@@ -99,14 +98,14 @@ jobs:
       - name: Checkout the branch deployed on this environment
         uses: actions/checkout@v5
         with:
-          ref: ${{ matrix.target == 'DCM_PROD' && 'main' || 'develop' }}
+          ref: ${{ matrix.ref }}
 
       - name: Full DCM plan
         id: plan
         uses: snowflakedb/snowflake-actions/dcm/plan@v3
         with:
           target: ${{ matrix.target }}
-          project-path: dcm/${{ matrix.project }}/
+          project-path: ${{ matrix.path }}
           comment-on-pr: "false"
 
       - name: The plan must be empty

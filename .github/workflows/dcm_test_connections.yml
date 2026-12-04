@@ -1,10 +1,12 @@
 # =============================================================================
 # DCM - Test connections
-# Checks, for every DCM project and every environment, that GitHub can log in
-# to Snowflake (OIDC workload identity) with the deployer role declared as
-# project_owner in the project's manifest.yml.
+# Checks, for every DCM project and every target, that GitHub can log in to
+# Snowflake (OIDC workload identity) through the right GitHub environment, with
+# the deployer role declared as project_owner in the project's manifest.yml.
+# Projects, targets and environments: .github/scripts/dcm_matrix.sh (scope "all").
 # Based on Snowflake-Labs sample "DCM 1) Test Connections".
-# Trigger: manual only (Actions tab > Run workflow).
+# Trigger: manual only (Actions tab > Run workflow), from develop: the
+# environments only accept protected refs (PROD environments require approval).
 # =============================================================================
 name: "DCM - Test connections"
 
@@ -12,21 +14,39 @@ on:
   workflow_dispatch:
 
 permissions:
-  id-token: write   # required to request the OIDC token
   contents: read
 
 jobs:
-  CONNECTION_TEST:
-    name: "${{ matrix.project }} / ${{ matrix.target }}"
+  PREPARE:
+    name: "List DCM projects and targets"
     runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: List every project and target
+        id: select
+        run: |
+          set -euo pipefail
+          MATRIX=$(.github/scripts/dcm_matrix.sh all)
+          echo "Connections to test: $MATRIX"
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+
+  CONNECTION_TEST:
+    name: "${{ matrix.project }} / ${{ matrix.target }} (${{ matrix.environment }})"
+    needs: PREPARE
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write             # required to request the OIDC token
+      contents: read
     strategy:
       fail-fast: false            # run every combination even if one fails
       matrix:
-        project: [master_data, sales]
-        target: [DCM_DEV, DCM_STAGING, DCM_PROD]
-    # The GitHub environment name must match the manifest target name
-    # and the SUBJECT of the Snowflake service user.
-    environment: ${{ matrix.target }}
+        include: ${{ fromJson(needs.PREPARE.outputs.matrix) }}
+    # The GitHub environment selects the OIDC subject, hence the Snowflake service user.
+    environment: ${{ matrix.environment }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -36,7 +56,7 @@ jobs:
         uses: snowflakedb/snowflake-actions/dcm/connection-test@v3
         with:
           target: ${{ matrix.target }}
-          project-path: dcm/${{ matrix.project }}/   # must end with "/"
+          project-path: ${{ matrix.path }}   # must end with "/"
           # snowflake-user intentionally left unset: OIDC service users
           # are identified from the GitHub token (see Snowflake actions README).
 

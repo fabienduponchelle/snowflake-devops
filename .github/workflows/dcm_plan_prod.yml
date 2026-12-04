@@ -1,9 +1,12 @@
 # =============================================================================
 # DCM - Plan PROD (PR to main)
-# Full plan of every DCM project against DCM_PROD for a pull request to main
-# (weekly promotion PR or hotfix PR). Every job requires an approval of the
-# DCM_PROD environment. DROP operations are blocked unless the PR has the
-# "allow-drops" label. The RESULT job is the required status check for main.
+# Full plan of every DCM project for a pull request to main (weekly promotion
+# PR or hotfix PR): DCM_PROD of every project, plus the centralized targets
+# (platform DCM_CENTRALIZED, governance DCM_GOV). Every job requires an
+# approval of its environment (DCM_PROD, DCM_PLATFORM_PROD, DCM_CENTRALIZED).
+# DROP operations are blocked unless the PR has the "allow-drops" label.
+# The RESULT job is the required status check for main.
+# Project list, order and GitHub environment: .github/scripts/dcm_matrix.sh
 # Triggers:
 #   - pull_request_target: PRs opened by people (hotfixes)
 #   - workflow_dispatch: promotion PRs opened by the "Prepare weekly release"
@@ -11,11 +14,11 @@
 #     Must be run from main ("Use workflow from: main").
 #
 # SECURITY: pull_request_target, not pull_request.
-#   - This workflow file is read from main (released code), never from the PR:
-#     the DCM_PROD approval always approves this reviewed workflow.
-#   - The run ref is main, so the DCM_PROD environment can be restricted to main.
-#   - Only the DCM definitions of the PR are checked out (data, never executed
-#     on the runner); the Snowflake account of the manifests is checked first.
+#   - This workflow file and the scripts are read from main (released code),
+#     never from the PR: the approval always approves this reviewed workflow.
+#   - The run ref is main, so the PROD environments can be restricted to main.
+#   - The PR merge result is checked out in pr/ as data (DCM definitions),
+#     never executed; the Snowflake account of the manifests is checked first.
 #   - PRs from forks are not planned.
 # =============================================================================
 name: "DCM - Plan PROD (PR to main)"
@@ -38,8 +41,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Dependencies first. Projects not listed come last.
-  DEPLOY_ORDER: "master_data sales"
   PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
 
 jobs:
@@ -52,7 +53,7 @@ jobs:
       contents: read
       pull-requests: read    # read the PR labels
     outputs:
-      projects: ${{ steps.select.outputs.projects }}
+      matrix: ${{ steps.select.outputs.matrix }}
       allow_drops: ${{ steps.drops.outputs.allow_drops }}
     steps:
       - name: Check the run ref and the pull request
@@ -70,27 +71,25 @@ jobs:
             exit 1
           fi
 
-      - name: Checkout the PR merge result
+      - name: Checkout main (trusted scripts)
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Checkout the PR merge result in pr/ (data only)
         uses: actions/checkout@v5
         with:
           ref: refs/pull/${{ env.PR_NUMBER }}/merge
+          path: pr
           persist-credentials: false
 
-      - name: List all DCM projects (PROD always gets a full plan)
+      - name: List every DCM project and target (PROD always gets a full plan)
         id: select
         run: |
           set -euo pipefail
-          ALL=$(find dcm -mindepth 2 -maxdepth 2 -name manifest.yml | cut -d/ -f2 | sort -u)
-          ORDERED=()
-          for p in $DEPLOY_ORDER; do
-            if echo "$ALL" | grep -qx "$p"; then ORDERED+=("$p"); fi
-          done
-          for p in $ALL; do
-            if ! printf '%s\n' "${ORDERED[@]}" | grep -qx "$p"; then ORDERED+=("$p"); fi
-          done
-          JSON=$(printf '%s\n' "${ORDERED[@]}" | jq -R . | jq -s -c .)
-          echo "Projects: $JSON"
-          echo "projects=$JSON" >> "$GITHUB_OUTPUT"
+          MATRIX=$(.github/scripts/dcm_matrix.sh --root pr prod)
+          echo "Plans (in order): $MATRIX"
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
 
       - name: Read the allow-drops label of the PR
         id: drops
@@ -104,10 +103,10 @@ jobs:
           echo "allow_drops=$ALLOW" >> "$GITHUB_OUTPUT"
 
   PLAN:
-    name: "Plan ${{ matrix.project }} on DCM_PROD"
+    name: "Plan ${{ matrix.project }} on ${{ matrix.target }}"
     needs: PREPARE
     runs-on: ubuntu-latest
-    environment: DCM_PROD           # requires approval
+    environment: ${{ matrix.environment }}   # requires approval
     permissions:
       id-token: write               # OIDC token for Snowflake
       contents: read
@@ -115,38 +114,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: ${{ fromJson(needs.PREPARE.outputs.projects) }}
+        include: ${{ fromJson(needs.PREPARE.outputs.matrix) }}
     steps:
-      - name: Checkout the PR merge result
+      - name: Checkout main (trusted scripts)
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Checkout the PR merge result in pr/ (data only)
         uses: actions/checkout@v5
         with:
           ref: refs/pull/${{ env.PR_NUMBER }}/merge
+          path: pr
           persist-credentials: false
 
       # The manifest comes from the PR: never send the OIDC token to another Snowflake account.
       - name: Check the Snowflake account of the manifest
         env:
-          MANIFEST: dcm/${{ matrix.project }}/manifest.yml
           EXPECTED_ACCOUNT: ${{ vars.SNOWFLAKE_ACCOUNT }}
-        run: |
-          set -euo pipefail
-          if [ -z "$EXPECTED_ACCOUNT" ]; then
-            echo "::error::Repository variable SNOWFLAKE_ACCOUNT is not set."
-            exit 1
-          fi
-          ACCOUNTS=$(yq -r '.targets[].account_identifier' "$MANIFEST" | sort -u)
-          if [ "$ACCOUNTS" != "$EXPECTED_ACCOUNT" ]; then
-            echo "::error::$MANIFEST must target the account $EXPECTED_ACCOUNT only (found: $(echo $ACCOUNTS))."
-            exit 1
-          fi
-          echo "Account checked: $EXPECTED_ACCOUNT"
+        run: .github/scripts/check_manifest_account.sh "pr/${{ matrix.path }}manifest.yml"
 
-      - name: DCM plan against PROD
+      - name: DCM plan
         id: plan
         uses: snowflakedb/snowflake-actions/dcm/plan@v3
         with:
-          target: DCM_PROD
-          project-path: dcm/${{ matrix.project }}/
+          target: ${{ matrix.target }}
+          project-path: pr/${{ matrix.path }}
           comment-on-pr: "true"
 
       - name: Check DROP operations against the allow-drops label
