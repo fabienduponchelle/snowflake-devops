@@ -1,0 +1,178 @@
+# =============================================================================
+# DCM - Deploy PROD (push to main)
+# After a merge into main (weekly promotion or hotfix): full deploy of every
+# DCM project to DCM_PROD, one at a time, in dependency order. Every job
+# requires an approval of the DCM_PROD environment.
+# DROP operations are blocked unless the merged PR has the "allow-drops" label.
+# Then a version tag and a GitHub release are created:
+#   promote/2026.49 -> v2026.49
+#   hotfix/*        -> next patch of the latest tag (v2026.49.1, v2026.49.2...)
+# Manual run (Run workflow > "Use workflow from" a tag): redeploy / rollback to
+# that tag, no new release.
+# Based on Snowflake-Labs sample "DCM 3) Deploy to PROD".
+# =============================================================================
+name: "DCM - Deploy PROD (push to main)"
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      allow_drops:
+        description: "Allow DROP of database, schema, table or stage"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Never run two PROD deployments at the same time; queue them instead.
+concurrency:
+  group: dcm-deploy-prod
+  cancel-in-progress: false
+
+env:
+  # Dependencies first. Projects not listed come last.
+  DEPLOY_ORDER: "master_data sales"
+
+jobs:
+  PREPARE:
+    name: "Projects, drop policy and release tag"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read    # read the merged PR (labels, branch, body)
+    outputs:
+      projects: ${{ steps.select.outputs.projects }}
+      allow_drops: ${{ steps.release.outputs.allow_drops }}
+      tag: ${{ steps.release.outputs.tag }}
+      pr_number: ${{ steps.release.outputs.pr_number }}
+    steps:
+      - name: Checkout repository (full history and tags)
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: List all DCM projects (PROD always gets a full deploy)
+        id: select
+        run: |
+          set -euo pipefail
+          ALL=$(find dcm -mindepth 2 -maxdepth 2 -name manifest.yml | cut -d/ -f2 | sort -u)
+          ORDERED=()
+          for p in $DEPLOY_ORDER; do
+            if echo "$ALL" | grep -qx "$p"; then ORDERED+=("$p"); fi
+          done
+          for p in $ALL; do
+            if ! printf '%s\n' "${ORDERED[@]}" | grep -qx "$p"; then ORDERED+=("$p"); fi
+          done
+          JSON=$(printf '%s\n' "${ORDERED[@]}" | jq -R . | jq -s -c .)
+          echo "Projects (in order): $JSON"
+          echo "projects=$JSON" >> "$GITHUB_OUTPUT"
+
+      - name: Read merged PR and compute release tag
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ALLOW_DROPS: ${{ inputs.allow_drops }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "Manual run on ${REF_NAME} (redeploy / rollback): no new release."
+            { echo "allow_drops=${INPUT_ALLOW_DROPS}"; echo "tag="; echo "pr_number="; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          PR_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
+                      --jq '[.[] | select(.base.ref == "main")][0] // {}')
+          PR_NUMBER=$(echo "$PR_JSON" | jq -r '.number // ""')
+          HEAD_REF=$(echo "$PR_JSON" | jq -r '.head.ref // ""')
+          LABELS=$(echo "$PR_JSON" | jq -r '[.labels[]?.name] | join(",")')
+          ALLOW=false
+          if echo ",${LABELS}," | grep -q ",allow-drops,"; then ALLOW=true; fi
+
+          case "$HEAD_REF" in
+            promote/*)
+              TAG="v${HEAD_REF#promote/}"
+              ;;
+            hotfix/*)
+              LAST=$(git tag -l 'v*' --sort=-v:refname | head -n1)
+              if [ -z "$LAST" ]; then
+                TAG="v$(date -u +%G.%V).1"
+              elif [[ "$LAST" =~ ^(v[0-9]+\.[0-9]+)\.([0-9]+)$ ]]; then
+                TAG="${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1))"
+              else
+                TAG="${LAST}.1"
+              fi
+              ;;
+            *)
+              TAG=""
+              ;;
+          esac
+
+          if [ -n "$TAG" ] && git rev-parse -q --verify "refs/tags/${TAG}" > /dev/null; then
+            echo "::error::Tag ${TAG} already exists."
+            exit 1
+          fi
+          echo "PR #${PR_NUMBER:-?} (${HEAD_REF:-unknown}) | allow drops: ${ALLOW} | release tag: ${TAG:-none}"
+          { echo "allow_drops=${ALLOW}"; echo "tag=${TAG}"; echo "pr_number=${PR_NUMBER}"; } >> "$GITHUB_OUTPUT"
+
+  DEPLOY:
+    name: "Deploy ${{ matrix.project }} to DCM_PROD"
+    needs: PREPARE
+    runs-on: ubuntu-latest
+    environment: DCM_PROD           # requires approval
+    permissions:
+      id-token: write               # OIDC token for Snowflake
+      contents: read
+      pull-requests: write          # deploy summary comment on the merged PR
+    strategy:
+      max-parallel: 1               # one project at a time, in the order given
+      fail-fast: true               # if a project fails, the next ones are cancelled
+      matrix:
+        project: ${{ fromJson(needs.PREPARE.outputs.projects) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      # Fresh full plan at deploy time (required by the deploy action).
+      - name: DCM plan against PROD
+        uses: snowflakedb/snowflake-actions/dcm/plan@v3
+        with:
+          target: DCM_PROD
+          project-path: dcm/${{ matrix.project }}/
+          comment-on-pr: "false"
+
+      - name: DCM deploy to PROD
+        uses: snowflakedb/snowflake-actions/dcm/deploy@v3
+        with:
+          target: DCM_PROD
+          project-path: dcm/${{ matrix.project }}/
+          allow-drops: ${{ needs.PREPARE.outputs.allow_drops }}
+          comment-on-pr: "true"
+
+  RELEASE:
+    name: "Tag and publish release"
+    needs: [PREPARE, DEPLOY]
+    if: needs.PREPARE.outputs.tag != ''   # only after a successful deploy of a merged PR
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write        # create the tag and the release
+      pull-requests: read
+    steps:
+      - name: Create tag and GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.PREPARE.outputs.tag }}
+          PR_NUMBER: ${{ needs.PREPARE.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PR_NUMBER" ]; then
+            gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json body --jq .body > notes.md
+          else
+            echo "Release ${TAG}" > notes.md
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$TAG" --notes-file notes.md
+          echo "### 🏷️ Release ${TAG} published" >> "$GITHUB_STEP_SUMMARY"
