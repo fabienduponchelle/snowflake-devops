@@ -7,7 +7,11 @@
 - [ ] Hotfix (PR targets `main`)
 - [ ] Chore (CI, docs, repository settings)
 
-## Data products impacted
+## DCM projects impacted
+- [ ] platform (deployed from `develop` / `main` only, never from `dev`)
+- [ ] governance (planned and deployed with PROD only)
+- [ ] common
+- [ ] bronze
 - [ ] master_data
 - [ ] sales
 - [ ] None (CI / repository only)

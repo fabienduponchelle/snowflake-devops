@@ -1,0 +1,72 @@
+manifest_version: 2
+
+type: DCM_PROJECT
+
+#---------------------------------------------
+
+default_target: DCM_DEV
+
+# POC project: mirrors the targets of the real platform project (one per environment + CENTRALIZED).
+# Privileged project (the real deployer holds MANAGE GRANTS): never deployed from the generated dev branch,
+# dedicated GitHub environments / service users (DCM_PLATFORM_<ENV>, DCM_CENTRALIZED).
+targets:
+  DCM_DEV:
+    account_identifier: CGFAKCZ-WTB72471
+    project_name: DB_DEVOPS.DEPLOYMENT.DCM_DEVOPS_PLATFORM_DEV
+    project_owner: FR_DEPLOYER_PLATFORM_DEV
+    templating_config: DEV
+
+  DCM_STAGING:
+    account_identifier: CGFAKCZ-WTB72471
+    project_name: DB_DEVOPS.DEPLOYMENT.DCM_DEVOPS_PLATFORM_STAGING
+    project_owner: FR_DEPLOYER_PLATFORM_STAGING
+    templating_config: STAGING
+
+  DCM_PROD:
+    account_identifier: CGFAKCZ-WTB72471
+    project_name: DB_DEVOPS.DEPLOYMENT.DCM_DEVOPS_PLATFORM_PROD
+    project_owner: FR_DEPLOYER_PLATFORM_PROD
+    templating_config: PROD
+
+  DCM_CENTRALIZED:
+    account_identifier: CGFAKCZ-WTB72471
+    project_name: DB_DEVOPS.DEPLOYMENT.DCM_DEVOPS_PLATFORM_CENTRALIZED
+    project_owner: FR_DEPLOYER_PLATFORM_CENTRALIZED
+    templating_config: CENTRALIZED
+
+#---------------------------------------------
+
+templating:
+
+  configurations:
+
+    # DEV CONFIGURATION ---------------------------------------------
+    DEV:
+      env_name: "DEV"
+      env_label: "DEVELOPMENT"
+      env_suffix: "_DEV"
+
+
+
+    # STAGING CONFIGURATION ---------------------------------------------
+    STAGING:
+      env_name: "STAGING"
+      env_label: "STAGING"
+      env_suffix: "_STAGING"
+
+
+
+    # PROD CONFIGURATION ---------------------------------------------
+    PROD:
+      env_name: "PROD"
+      env_label: "PRODUCTION"
+      env_suffix: "_PROD"
+
+
+
+    # CENTRALIZED CONFIGURATION ---------------------------------------------
+    # Deployed with PROD (from main), after the PROD platform
+    CENTRALIZED:
+      env_name: "CENTRALIZED"
+      env_label: "CENTRALIZED"
+      env_suffix: ""
