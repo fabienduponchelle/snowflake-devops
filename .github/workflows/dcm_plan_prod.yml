@@ -1,0 +1,139 @@
+# =============================================================================
+# DCM - Plan PROD (PR to main)
+# Full plan of every DCM project against DCM_PROD for a pull request to main
+# (weekly promotion PR or hotfix PR). Every job requires an approval of the
+# DCM_PROD environment. DROP operations are blocked unless the PR has the
+# "allow-drops" label. The RESULT job is the required status check for main.
+# Triggers:
+#   - pull_request: PRs opened by people (hotfixes)
+#   - workflow_dispatch: promotion PRs opened by the "Prepare weekly release"
+#     workflow (PRs created by GitHub Actions do not trigger pull_request events)
+# =============================================================================
+name: "DCM - Plan PROD (PR to main)"
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Number of the pull request to main to plan"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dcm-plan-prod-pr-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: true
+
+env:
+  # Dependencies first. Projects not listed come last.
+  DEPLOY_ORDER: "master_data sales"
+
+jobs:
+  PREPARE:
+    name: "List DCM projects and drop policy"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read    # read the PR labels
+    outputs:
+      projects: ${{ steps.select.outputs.projects }}
+      allow_drops: ${{ steps.drops.outputs.allow_drops }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: List all DCM projects (PROD always gets a full plan)
+        id: select
+        run: |
+          set -euo pipefail
+          ALL=$(find dcm -mindepth 2 -maxdepth 2 -name manifest.yml | cut -d/ -f2 | sort -u)
+          ORDERED=()
+          for p in $DEPLOY_ORDER; do
+            if echo "$ALL" | grep -qx "$p"; then ORDERED+=("$p"); fi
+          done
+          for p in $ALL; do
+            if ! printf '%s\n' "${ORDERED[@]}" | grep -qx "$p"; then ORDERED+=("$p"); fi
+          done
+          JSON=$(printf '%s\n' "${ORDERED[@]}" | jq -R . | jq -s -c .)
+          echo "Projects: $JSON"
+          echo "projects=$JSON" >> "$GITHUB_OUTPUT"
+
+      - name: Read the allow-drops label of the PR
+        id: drops
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          LABELS=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json labels --jq '[.labels[].name] | join(",")')
+          if echo ",$LABELS," | grep -q ",allow-drops,"; then ALLOW=true; else ALLOW=false; fi
+          echo "PR #$PR_NUMBER labels: ${LABELS:-none} | allow drops: $ALLOW"
+          echo "allow_drops=$ALLOW" >> "$GITHUB_OUTPUT"
+
+  PLAN:
+    name: "Plan ${{ matrix.project }} on DCM_PROD"
+    needs: PREPARE
+    runs-on: ubuntu-latest
+    environment: DCM_PROD           # requires approval
+    permissions:
+      id-token: write               # OIDC token for Snowflake
+      contents: read
+      pull-requests: write          # post the plan as a PR comment
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ${{ fromJson(needs.PREPARE.outputs.projects) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: DCM plan against PROD
+        id: plan
+        uses: snowflakedb/snowflake-actions/dcm/plan@v3
+        with:
+          target: DCM_PROD
+          project-path: dcm/${{ matrix.project }}/
+          comment-on-pr: "true"
+
+      - name: Check DROP operations against the allow-drops label
+        env:
+          PLAN_FILE: ${{ steps.plan.outputs.plan-file }}
+          ALLOW_DROPS: ${{ needs.PREPARE.outputs.allow_drops }}
+        run: |
+          set -euo pipefail
+          DROPS=$(jq -c '[.changeset[] | select(.type == "DROP" and (.object_id.domain | IN("DATABASE", "SCHEMA", "TABLE", "STAGE")))]' "$PLAN_FILE")
+          COUNT=$(echo "$DROPS" | jq 'length')
+          if [ "$COUNT" -eq 0 ]; then
+            echo "No DROP of database, schema, table or stage in the plan."
+            exit 0
+          fi
+          echo "The plan contains $COUNT DROP operation(s):"
+          echo "$DROPS" | jq -r '.[] | "  - DROP \(.object_id.domain) \(.object_id.fqn)"'
+          if [ "$ALLOW_DROPS" = "true" ]; then
+            echo "::warning::DROP operations allowed by the 'allow-drops' label. Back up the data before merging."
+          else
+            echo "::error::DROP operations found. Add the 'allow-drops' label if they are intentional."
+            exit 1
+          fi
+
+  RESULT:
+    name: "DCM plan PROD - result"
+    needs: [PREPARE, PLAN]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Aggregate plan results
+        env:
+          PREPARE_RESULT: ${{ needs.PREPARE.result }}
+          PLAN_RESULT: ${{ needs.PLAN.result }}
+        run: |
+          echo "Prepare: $PREPARE_RESULT | Plan: $PLAN_RESULT"
+          if [ "$PREPARE_RESULT" != "success" ] || [ "$PLAN_RESULT" != "success" ]; then
+            echo "::error::PROD plan failed, was not approved, or contains unapproved DROP operations."
+            exit 1
+          fi
+          echo "All PROD plans succeeded."

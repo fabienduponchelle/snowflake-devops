@@ -1,0 +1,123 @@
+# =============================================================================
+# DCM - Prepare weekly release
+# 1. Finds the latest develop commit successfully deployed to STAGING
+#    (latest successful "DCM - Deploy STAGING" run triggered by a push).
+# 2. Stops with "nothing to release" if main already contains it.
+# 3. Creates branch promote/<version> on that commit (+ an empty release commit),
+#    opens the promotion PR to main with release notes,
+#    and starts the PROD plan for it (approval required).
+# Version: ISO year.week by default (e.g. 2026.49).
+# =============================================================================
+name: "DCM - Prepare weekly release"
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (empty = current ISO year.week, e.g. 2026.49)"
+        required: false
+        default: ""
+  # Optional: prepare automatically the day before the release slot
+  # (cron is in UTC; this example = Wednesday 16:00 UTC).
+  # schedule:
+  #   - cron: "0 16 * * 3"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dcm-prepare-release
+  cancel-in-progress: false
+
+jobs:
+  PREPARE_RELEASE:
+    name: "Prepare promotion PR"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write        # push the promote/* branch
+      pull-requests: write   # open the promotion PR
+      actions: write         # start the PROD plan workflow
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Create promotion branch and PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin --prune
+
+          VERSION="${INPUT_VERSION:-$(date -u +%G.%V)}"
+          BRANCH="promote/${VERSION}"
+
+          # 1) Latest develop commit successfully deployed to STAGING
+          SHA=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow dcm_deploy_staging.yml \
+                  --branch develop --event push --status success --limit 1 \
+                  --json headSha --jq '.[0].headSha // ""')
+          if [ -z "$SHA" ]; then
+            echo "::error::No successful STAGING deployment found on develop."
+            exit 1
+          fi
+          DEVELOP_HEAD=$(git rev-parse origin/develop)
+          echo "develop HEAD:            $DEVELOP_HEAD"
+          echo "Validated on STAGING:    $SHA"
+
+          # 2) Anything to release?
+          AHEAD=$(git rev-list --count "origin/main..${SHA}")
+          if [ "$AHEAD" -eq 0 ]; then
+            echo "Nothing to release: main already contains the validated commit."
+            echo "### 💤 No release this week: nothing new validated on STAGING" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # 3) One promotion per version
+          if git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null; then
+            echo "::error::Branch $BRANCH already exists. Close its PR and delete the branch to prepare again."
+            exit 1
+          fi
+
+          # Release notes: one line per change merged into develop
+          NOTES=$(git log --first-parent --format='- %s' "origin/main..${SHA}")
+
+          # 4) Promotion branch = validated commit + empty release commit
+          git checkout -b "$BRANCH" "$SHA"
+          git commit --allow-empty -m "release: ${VERSION}"
+          git push origin "$BRANCH"
+
+          {
+            echo "## Release ${VERSION}"
+            echo ""
+            echo "Promotion of the develop commit validated on STAGING: \`${SHA}\`"
+            if [ "$SHA" != "$DEVELOP_HEAD" ]; then
+              echo ""
+              echo "> develop has moved since (\`${DEVELOP_HEAD}\`): later changes are NOT part of this release."
+            fi
+            echo ""
+            echo "### Changes"
+            echo "$NOTES"
+            echo ""
+            echo "### Checklist"
+            echo "- [ ] PROD plan approved and reviewed (comments below)"
+            echo "- [ ] DROP operations, if any, are intentional and data is backed up"
+            echo "- [ ] Merge with **Create a merge commit** (never squash a promotion)"
+          } > release_body.md
+
+          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
+            --title "release: ${VERSION}" --body-file release_body.md
+          PR_NUMBER=$(gh pr view "$BRANCH" --repo "$GITHUB_REPOSITORY" --json number --jq .number)
+
+          # 5) PROD plan for this PR (PRs created by Actions do not trigger pull_request events)
+          gh workflow run dcm_plan_prod.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f pr_number="$PR_NUMBER"
+
+          {
+            echo "### 🚀 Release ${VERSION} prepared"
+            echo "- Promotion PR: #${PR_NUMBER}"
+            echo "- Validated commit: \`${SHA}\`"
+            echo "- PROD plan started: approve it in the Actions tab"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,64 @@
+manifest_version: 2
+
+type: DCM_PROJECT
+
+#---------------------------------------------
+
+default_target: DCM_DEV
+
+targets:
+  DCM_DEV:
+    account_identifier: CGFAKCZ-WTB72471
+    project_name: DB_DEVOPS.DEPLOYMENT.DCM_DEVOPS_SALES_DEV
+    project_owner: FR_DEPLOYER_SALES_DEV
+    templating_config: DEV
+
+  DCM_STAGING:
+    account_identifier: CGFAKCZ-WTB72471
+    project_name: DB_DEVOPS.DEPLOYMENT.DCM_DEVOPS_SALES_STAGING
+    project_owner: FR_DEPLOYER_SALES_STAGING
+    templating_config: STAGING
+
+  DCM_PROD:
+    account_identifier: CGFAKCZ-WTB72471
+    project_name: DB_DEVOPS.DEPLOYMENT.DCM_DEVOPS_SALES_PROD
+    project_owner: FR_DEPLOYER_SALES_PROD
+    templating_config: PROD
+
+#---------------------------------------------
+
+templating:
+
+  # DEFAULT CONFIGURATION ---------------------------------------------
+  defaults:
+    # Global settings
+    database_name: "DB_SALES"
+
+
+
+  configurations:
+  
+    # DEV CONFIGURATION ---------------------------------------------
+    DEV:
+      # Global settings
+      env_name: "DEV"
+      env_label: "DEVELOPMENT"
+      env_suffix: "_DEV"
+      
+
+
+    # STAGING CONFIGURATION ---------------------------------------------  
+    STAGING:
+      # Global settings
+      env_name: "STAGING"
+      env_label: "STAGING"
+      env_suffix: "_STAGING"
+
+
+    
+    # PROD CONFIGURATION ---------------------------------------------
+    PROD:
+      # Global settings
+      env_name: "PROD"
+      env_label: "PRODUCTION"
+      env_suffix: "_PROD"
