@@ -198,28 +198,46 @@ jobs:
     if: needs.PREPARE.outputs.kind == 'hotfix'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write        # push the backmerge/* branch
       pull-requests: write   # open the back-merge PR
     steps:
-      - name: Open PR main -> develop
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      # A PR main -> develop is never up to date with develop. Instead:
+      # branch from develop, merge main into it, open the PR from that branch.
+      - name: Create back-merge branch and PR
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.PREPARE.outputs.tag }}
         run: |
           set -euo pipefail
-          EXISTING=$(gh pr list --repo "$GITHUB_REPOSITORY" --base develop --head main --state open \
-                       --json number --jq '.[0].number // ""')
-          if [ -n "$EXISTING" ]; then
-            echo "Back-merge PR #${EXISTING} is already open: it now includes ${TAG}."
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin --prune
+
+          BRANCH="backmerge/${TAG}"
+          if [ "$(git rev-list --count origin/develop..origin/main)" -eq 0 ]; then
+            echo "develop already contains main: no back-merge needed."
             exit 0
           fi
+
+          git checkout -b "$BRANCH" origin/develop
+          if ! git merge --no-ff --no-edit -m "chore: back-merge ${TAG} into develop" origin/main; then
+            git merge --abort || true
+            echo "::warning::Conflicts between main and develop: do the back-merge manually (branch from develop, merge origin/main, resolve, PR to develop)."
+            echo "### ⚠️ Back-merge of ${TAG} needs a manual conflict resolution" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git push origin "$BRANCH"
+
           BODY="Brings hotfix ${TAG} back into develop, so the next weekly release keeps the fix.
 
           - In this PR: click \"Approve workflows to run\" (STAGING plan required check).
-          - Merge with **Create a merge commit** (never squash a back-merge).
-          - On conflicts: create a branch from develop, merge origin/main into it, resolve, and open a PR to develop instead."
-          if ! gh pr create --repo "$GITHUB_REPOSITORY" --base develop --head main \
-                 --title "chore: back-merge ${TAG} into develop" --body "$BODY"; then
-            echo "::warning::Could not open the back-merge PR (develop may already contain main). Check manually."
-          fi
-          echo "### 🔁 Back-merge PR main -> develop opened for ${TAG}" >> "$GITHUB_STEP_SUMMARY"
+          - If develop has moved, \"Update branch\" is safe here (it updates this backmerge branch, not main).
+          - Merge with **Create a merge commit** (never squash a back-merge)."
+          gh pr create --repo "$GITHUB_REPOSITORY" --base develop --head "$BRANCH" \
+            --title "chore: back-merge ${TAG} into develop" --body "$BODY"
+          echo "### 🔁 Back-merge PR opened from ${BRANCH} for ${TAG}" >> "$GITHUB_STEP_SUMMARY"
