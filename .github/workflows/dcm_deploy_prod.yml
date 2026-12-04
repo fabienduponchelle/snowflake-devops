@@ -7,6 +7,7 @@
 # Then a version tag and a GitHub release are created:
 #   promote/2026.49 -> v2026.49
 #   hotfix/*        -> next patch of the latest tag (v2026.49.1, v2026.49.2...)
+# After a hotfix, a back-merge PR main -> develop is opened automatically.
 # Manual run (Run workflow > "Use workflow from" a tag): redeploy / rollback to
 # that tag, no new release.
 # Based on Snowflake-Labs sample "DCM 3) Deploy to PROD".
@@ -46,6 +47,7 @@ jobs:
       projects: ${{ steps.select.outputs.projects }}
       allow_drops: ${{ steps.release.outputs.allow_drops }}
       tag: ${{ steps.release.outputs.tag }}
+      kind: ${{ steps.release.outputs.kind }}
       pr_number: ${{ steps.release.outputs.pr_number }}
     steps:
       - name: Checkout repository (full history and tags)
@@ -80,7 +82,7 @@ jobs:
           set -euo pipefail
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             echo "Manual run on ${REF_NAME} (redeploy / rollback): no new release."
-            { echo "allow_drops=${INPUT_ALLOW_DROPS}"; echo "tag="; echo "pr_number="; } >> "$GITHUB_OUTPUT"
+            { echo "allow_drops=${INPUT_ALLOW_DROPS}"; echo "tag="; echo "kind="; echo "pr_number="; } >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -94,9 +96,11 @@ jobs:
 
           case "$HEAD_REF" in
             promote/*)
+              KIND="release"
               TAG="v${HEAD_REF#promote/}"
               ;;
             hotfix/*)
+              KIND="hotfix"
               LAST=$(git tag -l 'v*' --sort=-v:refname | head -n1)
               if [ -z "$LAST" ]; then
                 TAG="v$(date -u +%G.%V).1"
@@ -107,6 +111,7 @@ jobs:
               fi
               ;;
             *)
+              KIND=""
               TAG=""
               ;;
           esac
@@ -115,8 +120,8 @@ jobs:
             echo "::error::Tag ${TAG} already exists."
             exit 1
           fi
-          echo "PR #${PR_NUMBER:-?} (${HEAD_REF:-unknown}) | allow drops: ${ALLOW} | release tag: ${TAG:-none}"
-          { echo "allow_drops=${ALLOW}"; echo "tag=${TAG}"; echo "pr_number=${PR_NUMBER}"; } >> "$GITHUB_OUTPUT"
+          echo "PR #${PR_NUMBER:-?} (${HEAD_REF:-unknown}) | kind: ${KIND:-none} | allow drops: ${ALLOW} | release tag: ${TAG:-none}"
+          { echo "allow_drops=${ALLOW}"; echo "tag=${TAG}"; echo "kind=${KIND}"; echo "pr_number=${PR_NUMBER}"; } >> "$GITHUB_OUTPUT"
 
   DEPLOY:
     name: "Deploy ${{ matrix.project }} to DCM_PROD"
@@ -176,3 +181,35 @@ jobs:
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "$TAG" --notes-file notes.md
           echo "### 🏷️ Release ${TAG} published" >> "$GITHUB_STEP_SUMMARY"
+
+  BACK_MERGE:
+    name: "Open back-merge PR main -> develop"
+    needs: [PREPARE, RELEASE]
+    if: needs.PREPARE.outputs.kind == 'hotfix'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write   # open the back-merge PR
+    steps:
+      - name: Open PR main -> develop
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.PREPARE.outputs.tag }}
+        run: |
+          set -euo pipefail
+          EXISTING=$(gh pr list --repo "$GITHUB_REPOSITORY" --base develop --head main --state open \
+                       --json number --jq '.[0].number // ""')
+          if [ -n "$EXISTING" ]; then
+            echo "Back-merge PR #${EXISTING} is already open: it now includes ${TAG}."
+            exit 0
+          fi
+          BODY="Brings hotfix ${TAG} back into develop, so the next weekly release keeps the fix.
+
+          - In this PR: click \"Approve workflows to run\" (STAGING plan required check).
+          - Merge with **Create a merge commit** (never squash a back-merge).
+          - On conflicts: create a branch from develop, merge origin/main into it, resolve, and open a PR to develop instead."
+          if ! gh pr create --repo "$GITHUB_REPOSITORY" --base develop --head main \
+                 --title "chore: back-merge ${TAG} into develop" --body "$BODY"; then
+            echo "::warning::Could not open the back-merge PR (develop may already contain main). Check manually."
+          fi
+          echo "### 🔁 Back-merge PR main -> develop opened for ${TAG}" >> "$GITHUB_STEP_SUMMARY"

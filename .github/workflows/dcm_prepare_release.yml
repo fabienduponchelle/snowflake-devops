@@ -1,11 +1,12 @@
 # =============================================================================
 # DCM - Prepare weekly release
+# Trigger: manual only (Actions tab > Run workflow), before the weekly slot.
 # 1. Finds the latest develop commit successfully deployed to STAGING
 #    (latest successful "DCM - Deploy STAGING" run triggered by a push).
 # 2. Stops with "nothing to release" if main already contains it.
-# 3. Creates branch promote/<version> on that commit (+ an empty release commit),
-#    opens the promotion PR to main with release notes,
-#    and starts the PROD plan for it (approval required).
+# 3. Creates branch promote/<version> on that commit (+ an empty release commit)
+#    and opens the promotion PR to main with release notes.
+# Next, in the PR: "Approve workflows to run", then approve DCM_PROD for the plan.
 # Version: ISO year.week by default (e.g. 2026.49).
 # =============================================================================
 name: "DCM - Prepare weekly release"
@@ -21,7 +22,7 @@ on:
   # (cron is in UTC; this example = Wednesday 16:00 UTC).
   # schedule:
   #   - cron: "0 16 * * 3"
-
+  
 permissions:
   contents: read
 
@@ -36,7 +37,6 @@ jobs:
     permissions:
       contents: write        # push the promote/* branch
       pull-requests: write   # open the promotion PR
-      actions: write         # start the PROD plan workflow
     steps:
       - name: Checkout repository (full history)
         uses: actions/checkout@v5
@@ -103,6 +103,7 @@ jobs:
             echo "$NOTES"
             echo ""
             echo "### Checklist"
+            echo "- [ ] \"Approve workflows to run\" clicked on this PR"
             echo "- [ ] PROD plan approved and reviewed (comments below)"
             echo "- [ ] DROP operations, if any, are intentional and data is backed up"
             echo "- [ ] Merge with **Create a merge commit** (never squash a promotion)"
@@ -112,12 +113,9 @@ jobs:
             --title "release: ${VERSION}" --body-file release_body.md
           PR_NUMBER=$(gh pr view "$BRANCH" --repo "$GITHUB_REPOSITORY" --json number --jq .number)
 
-          # 5) PROD plan for this PR (PRs created by Actions do not trigger pull_request events)
-          gh workflow run dcm_plan_prod.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f pr_number="$PR_NUMBER"
-
           {
             echo "### 🚀 Release ${VERSION} prepared"
             echo "- Promotion PR: #${PR_NUMBER}"
             echo "- Validated commit: \`${SHA}\`"
-            echo "- PROD plan started: approve it in the Actions tab"
+            echo "- Next: in the PR, click \"Approve workflows to run\", then approve DCM_PROD for the plan"
           } >> "$GITHUB_STEP_SUMMARY"
