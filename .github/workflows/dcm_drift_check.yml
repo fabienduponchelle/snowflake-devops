@@ -27,6 +27,10 @@ concurrency:
   group: dcm-drift-check
   cancel-in-progress: false
 
+env:
+  # DCM env_var INIT (platform): TRUE only for the first deployment of an account (repository variable DCM_INIT)
+  INIT: ${{ vars.DCM_INIT || 'FALSE' }}
+
 jobs:
   PREPARE:
     name: "List DCM projects of develop (STAGING) and main (PROD)"
@@ -99,6 +103,12 @@ jobs:
         uses: actions/checkout@v5
         with:
           ref: ${{ matrix.ref }}
+
+      # DCM env_secrets declared in the manifest, from the secrets of this GitHub environment (same name)
+      - name: Export the DCM environment secrets
+        env:
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+        run: .github/scripts/export_env_secrets.sh "${{ matrix.path }}manifest.yml"
 
       - name: Full DCM plan
         id: plan

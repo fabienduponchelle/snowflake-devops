@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (empty = current ISO year.week, e.g. 2026.49)"
+        description: "Release version YYYY.WW or YYYY.WW.N, without v (empty = current ISO year.week, e.g. 2026.49)"
         required: false
         default: ""
   # Optional: prepare automatically the day before the release slot
@@ -54,6 +54,16 @@ jobs:
           git fetch origin --prune
 
           VERSION="${INPUT_VERSION:-$(date -u +%G.%V)}"
+          # Format YYYY.WW or YYYY.WW.N, without "v": the tag adds it (v<version>).
+          # A typo would create a protected tag that cannot be moved or deleted.
+          if ! [[ "$VERSION" =~ ^[0-9]{4}\.[0-9]{2}(\.[0-9]+)?$ ]]; then
+            echo "::error::Invalid version '${VERSION}': expected YYYY.WW or YYYY.WW.N, without a leading 'v' (e.g. 2026.49 or 2026.49.2)."
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/v${VERSION}" > /dev/null; then
+            echo "::error::Tag v${VERSION} already exists: choose another version (e.g. ${VERSION}.1)."
+            exit 1
+          fi
           BRANCH="promote/${VERSION}"
 
           # 1) Latest develop commit successfully deployed to STAGING
