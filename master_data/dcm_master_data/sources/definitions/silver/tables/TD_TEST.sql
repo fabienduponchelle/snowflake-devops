@@ -5,6 +5,5 @@
 -- ============================================================================
 DEFINE TABLE {{ object_name }} (
     TEST VARCHAR(10) COMMENT 'Test column / hotfix test'
-    {{- audit_columns() }}
 )
 COMMENT = 'Test table for the DevOps pipeline';
