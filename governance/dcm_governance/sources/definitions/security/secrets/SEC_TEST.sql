@@ -10,4 +10,4 @@
 DEFINE SECRET {{ object_name }}
 TYPE = GENERIC_STRING
 SECRET_STRING = {{ _snow.env_secret("TEST_SECRET") }}
-COMMENT = 'Test secret for the DevOps pipeline : {{ _snow.env_secret("TEST_SECRET") }}';
+COMMENT = 'Test secret for the DevOps pipeline';
