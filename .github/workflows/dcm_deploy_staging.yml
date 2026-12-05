@@ -33,6 +33,10 @@ concurrency:
   group: dcm-deploy-staging
   cancel-in-progress: false
 
+env:
+  # DCM env_var INIT (platform): TRUE only for the first deployment of an account (repository variable DCM_INIT)
+  INIT: ${{ vars.DCM_INIT || 'FALSE' }}
+
 jobs:
   PREPARE:
     name: "Select projects and drop policy"
@@ -126,6 +130,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+
+      # DCM env_secrets declared in the manifest, from the secrets of this GitHub environment (same name)
+      - name: Export the DCM environment secrets
+        env:
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+        run: .github/scripts/export_env_secrets.sh "${{ matrix.path }}manifest.yml"
 
       # Fresh plan at deploy time (required by the deploy action).
       - name: DCM plan

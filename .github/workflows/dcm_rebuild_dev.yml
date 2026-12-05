@@ -43,6 +43,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  # DCM env_var INIT (platform): TRUE only for the first deployment of an account (repository variable DCM_INIT)
+  INIT: ${{ vars.DCM_INIT || 'FALSE' }}
   DEV_BRANCH: dev
   BASE_BRANCH: develop
   DEV_LABEL: deploy-dev
@@ -54,8 +56,13 @@ env:
 jobs:
   REBUILD:
     name: "Rebuild dev branch"
-    # PRs from forks cannot push to this repository: ignore them.
-    if: github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository
+    # - PRs from forks cannot push to this repository: ignore them.
+    # - PR merged into develop: skipped, the push to develop that follows rebuilds dev.
+    #   (Closed without merge, or merged into main: rebuild, the PR must leave dev.)
+    if: >-
+      github.event_name != 'pull_request_target' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       !(github.event.action == 'closed' && github.event.pull_request.merged && github.event.pull_request.base.ref == 'develop'))
     runs-on: ubuntu-latest
     permissions:
       contents: write        # force-push the dev branch
@@ -183,6 +190,12 @@ jobs:
         env:
           EXPECTED_ACCOUNT: ${{ vars.SNOWFLAKE_ACCOUNT }}
         run: .github/scripts/check_manifest_account.sh "src/${{ matrix.path }}manifest.yml"
+
+      # DCM env_secrets declared in the manifest, from the secrets of this GitHub environment (same name)
+      - name: Export the DCM environment secrets
+        env:
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+        run: .github/scripts/export_env_secrets.sh "src/${{ matrix.path }}manifest.yml"
 
       - name: DCM plan
         uses: snowflakedb/snowflake-actions/dcm/plan@v3
