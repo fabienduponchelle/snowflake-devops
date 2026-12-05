@@ -38,6 +38,13 @@ targets:
 
 templating:
 
+  # Environment variables: values come from the shell (Snowflake CLI 3.24+), never from this file.
+  # INIT = TRUE only for the very first deployment of an account (skips the steps that need objects
+  # created later by the centralized project). The CI always supplies it: repository variable
+  # DCM_INIT, default FALSE.
+  env_vars:
+    - INIT:
+
   configurations:
 
     # DEV CONFIGURATION ---------------------------------------------

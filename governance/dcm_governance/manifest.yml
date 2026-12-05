@@ -19,6 +19,12 @@ targets:
 
 templating:
 
+  # Environment secrets: values come from the shell (Snowflake CLI 3.24+), never from this file.
+  # The CI exports them from the secrets of the GitHub environment of the job (DCM_CENTRALIZED),
+  # same name. Masked by DCM in plans, deployments and logs.
+  env_secrets:
+    - TEST_SECRET:
+
   # DEFAULT CONFIGURATION ---------------------------------------------
   defaults:
     database_name: "DB_GOVERNANCE"
