@@ -8,7 +8,7 @@
 #      push to develop or a manual run: DCM_DEV with the DCM_PLATFORM_DEV identity.
 #      Never from dev: an unreviewed PR never gets account-level privileges.
 #   2. Standard projects, from dev: those that differ between the last
-#      successfully deployed dev (tag "dev-deployed") and the new dev branch;
+#      successfully deployed dev (technical branch "ci/dev-deployed") and the new dev branch;
 #      a failed deployment is caught up by the next run.
 # DROP operations are allowed in DEV (removing a feature must remove its objects).
 #
@@ -46,8 +46,10 @@ env:
   DEV_BRANCH: dev
   BASE_BRANCH: develop
   DEV_LABEL: deploy-dev
-  # Moving tag on the dev commit last deployed successfully to DEV (never a v* tag)
-  DEPLOYED_TAG: dev-deployed
+  # Technical branch on the dev commit last deployed successfully to DEV.
+  # A branch, not a tag: a moving tag conflicts with the local tags of every clone
+  # ("would clobber existing tag"), a remote branch is simply updated on fetch.
+  DEPLOYED_BRANCH: ci/dev-deployed
 
 jobs:
   REBUILD:
@@ -80,8 +82,7 @@ jobs:
           MATRIX_SH="$RUNNER_TEMP/scripts/dcm_matrix.sh"
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          # --tags --force: also fetch the moving tag DEPLOYED_TAG (it may point to a former dev commit)
-          git fetch origin --prune --tags --force
+          git fetch origin --prune
 
           OLD_DEV=$(git rev-parse -q --verify "origin/${DEV_BRANCH}" || echo "")
           DEVELOP_SHA=$(git rev-parse "origin/${BASE_BRANCH}")
@@ -128,11 +129,11 @@ jobs:
           fi
 
           # 2. Standard projects: those that differ from the LAST SUCCESSFUL DEV deployment
-          #    (tag DEPLOYED_TAG, moved by the MARK job), not from the previous dev branch:
+          #    (branch DEPLOYED_BRANCH, moved by the MARK job), not from the previous dev branch:
           #    a failed or cancelled deployment is caught up by the next run.
-          DEPLOYED=$(git rev-parse -q --verify "refs/tags/${DEPLOYED_TAG}^{commit}" || echo "")
+          DEPLOYED=$(git rev-parse -q --verify "origin/${DEPLOYED_BRANCH}^{commit}" || echo "")
           if [ -z "$DEPLOYED" ]; then
-            echo "No ${DEPLOYED_TAG} tag: every project is deployed."
+            echo "No ${DEPLOYED_BRANCH} branch: every project is deployed."
             STANDARD=$("$MATRIX_SH" --root . dev)
           else
             echo "Changes since the last successful DEV deployment: ${DEPLOYED}"
@@ -207,17 +208,17 @@ jobs:
       (needs.DEPLOY.result == 'success' || needs.DEPLOY.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
-      contents: write        # move the DEPLOYED_TAG tag
+      contents: write        # move the DEPLOYED_BRANCH branch
     steps:
-      - name: Move the deployed tag to the deployed dev commit
+      - name: Move the deployed branch to the deployed dev commit
         env:
           GH_TOKEN: ${{ github.token }}
           DEV_SHA: ${{ needs.REBUILD.outputs.dev_sha }}
         run: |
           set -euo pipefail
-          if gh api "repos/${GITHUB_REPOSITORY}/git/refs/tags/${DEPLOYED_TAG}" > /dev/null 2>&1; then
-            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${DEPLOYED_TAG}" -f sha="$DEV_SHA" -F force=true > /dev/null
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${DEPLOYED_BRANCH}" > /dev/null 2>&1; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/heads/${DEPLOYED_BRANCH}" -f sha="$DEV_SHA" -F force=true > /dev/null
           else
-            gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${DEPLOYED_TAG}" -f sha="$DEV_SHA" > /dev/null
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/heads/${DEPLOYED_BRANCH}" -f sha="$DEV_SHA" > /dev/null
           fi
-          echo "${DEPLOYED_TAG} -> ${DEV_SHA}"
+          echo "${DEPLOYED_BRANCH} -> ${DEV_SHA}"
