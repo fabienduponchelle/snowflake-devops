@@ -35,6 +35,10 @@ concurrency:
   group: dcm-plan-staging-pr-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
+env:
+  # DCM env_var INIT (platform): TRUE only for the first deployment of an account (repository variable DCM_INIT)
+  INIT: ${{ vars.DCM_INIT || 'FALSE' }}
+
 jobs:
   DETECT:
     name: "Detect changed DCM projects"
@@ -105,6 +109,12 @@ jobs:
         env:
           EXPECTED_ACCOUNT: ${{ vars.SNOWFLAKE_ACCOUNT }}
         run: .github/scripts/check_manifest_account.sh "pr/${{ matrix.path }}manifest.yml"
+
+      # DCM env_secrets declared in the manifest, from the secrets of this GitHub environment (same name)
+      - name: Export the DCM environment secrets
+        env:
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+        run: .github/scripts/export_env_secrets.sh "pr/${{ matrix.path }}manifest.yml"
 
       - name: DCM plan
         id: plan
