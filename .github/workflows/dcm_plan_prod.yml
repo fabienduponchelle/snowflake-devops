@@ -11,12 +11,16 @@
 #   - pull_request_target: PRs opened by people (hotfixes)
 #   - workflow_dispatch: promotion PRs opened by the "Prepare weekly release"
 #     workflow (PRs created by GitHub Actions do not trigger pull_request events).
-#     Must be run from main ("Use workflow from: main").
+#     Must be run from a protected branch ("Use workflow from: develop" or main).
 #
 # SECURITY: pull_request_target, not pull_request.
-#   - This workflow file and the scripts are read from main (released code),
-#     never from the PR: the approval always approves this reviewed workflow.
-#   - The run ref is main, so the PROD environments can be restricted to main.
+#   - This workflow file and the scripts are read from the default branch
+#     (develop, reviewed code), never from the PR: the approval always approves
+#     a reviewed workflow. A workflow change merged into develop applies to the
+#     PROD plans at once (only "DCM - Deploy PROD" runs the version of main).
+#   - The run ref is develop, which the PROD environments must accept.
+#   (Since 2025-12-08, GitHub always runs pull_request_target from the DEFAULT branch,
+#    whatever the PR base branch: workflow file, GITHUB_REF, checkout, environment rules.)
 #   - The PR merge result is checked out in pr/ as data (DCM definitions),
 #     never executed; the Snowflake account of the manifests is checked first.
 #   - PRs from forks are not planned.
@@ -61,10 +65,14 @@ jobs:
       - name: Check the run ref and the pull request
         env:
           GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
-          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
-            echo "::error::Run this workflow from main (Use workflow from: main), not from ${GITHUB_REF}."
+          # Manual run: from a protected branch only (trusted workflow version).
+          # PR events: pull_request_target always runs from the default branch.
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] \
+             && [ "$GITHUB_REF" != "refs/heads/main" ] && [ "$GITHUB_REF" != "refs/heads/${DEFAULT_BRANCH}" ]; then
+            echo "::error::Run this workflow from ${DEFAULT_BRANCH} or main (Use workflow from), not from ${GITHUB_REF}."
             exit 1
           fi
           PR_JSON=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json baseRefName,isCrossRepository)
@@ -73,7 +81,7 @@ jobs:
             exit 1
           fi
 
-      - name: Checkout main (trusted scripts)
+      - name: Checkout the default branch (trusted scripts)
         uses: actions/checkout@v5
         with:
           persist-credentials: false
@@ -118,7 +126,7 @@ jobs:
       matrix:
         include: ${{ fromJson(needs.PREPARE.outputs.matrix) }}
     steps:
-      - name: Checkout main (trusted scripts)
+      - name: Checkout the default branch (trusted scripts)
         uses: actions/checkout@v5
         with:
           persist-credentials: false
