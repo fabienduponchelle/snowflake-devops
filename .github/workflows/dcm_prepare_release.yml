@@ -6,7 +6,8 @@
 # 2. Stops with "nothing to release" if main already contains it.
 # 3. Creates branch promote/<version> on that commit (+ an empty release commit)
 #    and opens the promotion PR to main with release notes.
-# Next, in the PR: "Approve workflows to run", then approve DCM_PROD for the plan.
+# The branch and the PR are created with the CI GitHub App token (environment CI_BOT),
+# so "DCM - Plan PROD" runs on the PR by itself. Next: approve DCM_PROD for the plan.
 # Version: ISO year.week by default (e.g. 2026.49).
 # =============================================================================
 name: "DCM - Prepare weekly release"
@@ -34,18 +35,30 @@ jobs:
   PREPARE_RELEASE:
     name: "Prepare promotion PR"
     runs-on: ubuntu-latest
+    environment: CI_BOT      # CI GitHub App credentials
     permissions:
-      contents: write        # push the promote/* branch
-      pull-requests: write   # open the promotion PR
+      contents: read         # writes (branch, PR) use the GitHub App token
     steps:
-      - name: Checkout repository (full history)
+      # A PR opened with GITHUB_TOKEN triggers no workflow (no required check, no plan):
+      # branches and PRs are created with the token of the CI GitHub App instead.
+      # App id / private key live in the GitHub environment CI_BOT (restricted to develop /
+      # main, used by no other job): the key is never exposed to the PR / DEV workflows.
+      - name: Get a token of the CI GitHub App
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.CI_BOT_APP_ID }}
+          private-key: ${{ secrets.CI_BOT_PRIVATE_KEY }}
+
+      - name: Checkout repository (full history, pushes with the App token)
         uses: actions/checkout@v5
         with:
           fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
 
       - name: Create promotion branch and PR
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
@@ -113,7 +126,6 @@ jobs:
             echo "$NOTES"
             echo ""
             echo "### Checklist"
-            echo "- [ ] \"Approve workflows to run\" clicked on this PR"
             echo "- [ ] PROD plan approved and reviewed (comments below)"
             echo "- [ ] DROP operations, if any, are intentional and data is backed up"
             echo "- [ ] Merge with **Create a merge commit** (never squash a promotion)"
@@ -127,5 +139,5 @@ jobs:
             echo "### 🚀 Release ${VERSION} prepared"
             echo "- Promotion PR: #${PR_NUMBER}"
             echo "- Validated commit: \`${SHA}\`"
-            echo "- Next: in the PR, click \"Approve workflows to run\", then approve DCM_PROD for the plan"
+            echo "- Next: in the PR, approve DCM_PROD for the plan (it starts by itself), review it, merge with a merge commit"
           } >> "$GITHUB_STEP_SUMMARY"
