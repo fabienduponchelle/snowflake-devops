@@ -109,6 +109,8 @@ jobs:
             *)
               KIND=""
               TAG=""
+              # Should not happen: the PROD plan (required check) refuses other branches
+              echo "::warning::Merged branch '${HEAD_REF:-unknown}' is neither promote/* nor hotfix/*: no release tag, no back-merge PR. Back-merge main into develop by hand."
               ;;
           esac
 
