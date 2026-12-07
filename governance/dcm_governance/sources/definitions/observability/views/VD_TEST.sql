@@ -6,6 +6,6 @@
 DEFINE VIEW {{ object_name }} (
     TEST COMMENT 'Test column'
 )
-COMMENT = 'Test view for the DevOps pipeline'
+COMMENT = 'Test view for the DevOps pipeline.'
 AS
 SELECT 'OK' AS test;
