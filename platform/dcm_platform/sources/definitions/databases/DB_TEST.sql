@@ -5,7 +5,7 @@
 -- One per target: DB_TEST_DEV, DB_TEST_STAGING, DB_TEST_PROD, DB_TEST (CENTRALIZED)
 -- ============================================================================
 DEFINE DATABASE {{ object_name }}
-COMMENT = 'Test database for the DevOps pipeline';
+COMMENT = 'Test database for the DevOps pipeline.';
 
 -- -----------------------------------------------------------------------
 -- Environment variable INIT (same pattern as the real platform project, tags.sql)
