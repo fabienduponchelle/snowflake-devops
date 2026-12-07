@@ -47,6 +47,9 @@ jobs:
     # PRs from forks are not planned (no Snowflake credentials for outside code).
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read    # mergeability of the PR
     outputs:
       matrix: ${{ steps.detect.outputs.matrix }}
     steps:
@@ -54,6 +57,12 @@ jobs:
         uses: actions/checkout@v5
         with:
           persist-credentials: false
+
+      # A conflicting PR has no merge result to plan: fail with a clear message
+      - name: Check that the PR does not conflict with its base branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/check_pr_mergeable.sh "${{ github.event.pull_request.number }}"
 
       - name: Checkout the PR merge result in pr/ (data only, full history for diff)
         uses: actions/checkout@v5
