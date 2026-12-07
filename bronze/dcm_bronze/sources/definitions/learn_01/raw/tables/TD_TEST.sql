@@ -1,4 +1,4 @@
-{% set object_name = database_name ~ env_suffix ~ '.RAW_LEARN_01.TD_TEST_DROP' -%}
+{% set object_name = database_name ~ env_suffix ~ '.RAW_LEARN_01.TD_TEST' -%}
 -- ============================================================================
 -- Bronze test table TD_TEST (data source LEARN_01)
 -- Test table used to validate the DevOps pipeline (GitHub Actions + DCM)
