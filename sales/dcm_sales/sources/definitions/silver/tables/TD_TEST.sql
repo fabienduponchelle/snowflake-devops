@@ -5,6 +5,7 @@
 -- ============================================================================
 DEFINE TABLE {{ object_name }} (
     TEST VARCHAR(2) COMMENT 'Test column',
-    TEST_2 VARCHAR(2) COMMENT 'Test column number 2 for the hotfix H1 step 10'
+    TEST_2 VARCHAR(2) COMMENT 'Test column number 2 for the hotfix H1 step 10',
+    TEST_CLONE VARCHAR(2) COMMENT 'Test column will be added after clone'
 )
 COMMENT = 'Test table for the DevOps pipeline';
