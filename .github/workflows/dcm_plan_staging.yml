@@ -94,6 +94,9 @@ jobs:
       matrix:
         include: ${{ fromJson(needs.DETECT.outputs.matrix) }}
     steps:
+      - name: PR version of the workflow
+        run: echo "THIS IS THE PR VERSION"
+
       - name: Checkout develop (trusted scripts)
         uses: actions/checkout@v5
         with:
