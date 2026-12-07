@@ -13,13 +13,15 @@
 # DROP operations are allowed in DEV (removing a feature must remove its objects).
 #
 # SECURITY: pull_request_target, not pull_request.
-#   - This workflow file and the scripts are read from the PR base branch
-#     (develop or main, reviewed code), never from the PR: a PR cannot change
-#     what runs with the credentials. The run ref is develop or main, so the DEV
-#     environments can be restricted to these branches.
+#   - This workflow file and the scripts are read from the default branch
+#     (develop, reviewed code), even for a PR to main, never from the PR: a PR
+#     cannot change what runs with the credentials. The run ref is develop, so
+#     the DEV environments can be restricted to develop.
+#   (Since 2025-12-08, GitHub always runs pull_request_target from the DEFAULT branch,
+#    whatever the PR base branch: workflow file, GITHUB_REF, checkout, environment rules.)
 #   - The rebuild only merges branches (git); the scripts are copied from the
-#     base branch BEFORE dev is rebuilt, and the deployed content is checked out
-#     in src/ as data, never executed.
+#     checked-out default branch BEFORE dev is rebuilt, and the deployed content
+#     is checked out in src/ as data, never executed.
 #   - The dev content is not reviewed: the Snowflake account of the manifests
 #     is checked before each deployment.
 # =============================================================================
@@ -76,7 +78,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Keep the trusted scripts of the base branch
+      - name: Keep the trusted scripts of the default branch
         run: cp -r .github/scripts "$RUNNER_TEMP/scripts"
 
       - name: Rebuild dev = develop + PRs labelled deploy-dev
@@ -173,7 +175,7 @@ jobs:
       matrix:
         include: ${{ fromJson(needs.REBUILD.outputs.matrix) }}
     steps:
-      - name: Checkout the base branch (trusted scripts)
+      - name: Checkout the default branch (trusted scripts)
         uses: actions/checkout@v5
         with:
           persist-credentials: false

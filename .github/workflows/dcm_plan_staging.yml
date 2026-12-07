@@ -13,6 +13,8 @@
 #   - This workflow file and the scripts are read from develop (reviewed code),
 #     never from the PR: a PR cannot change what runs with the credentials.
 #   - The run ref is develop, so the environments can be restricted to develop.
+#   (Since 2025-12-08, GitHub always runs pull_request_target from the DEFAULT branch,
+#    whatever the PR base branch: workflow file, GITHUB_REF, checkout, environment rules.)
 #   - The PR merge result is checked out in pr/ as data (DCM definitions),
 #     never executed; the Snowflake account of the manifests is checked first.
 #   - PRs from forks are not planned.

@@ -4,6 +4,7 @@
 -- Test table used to validate the DevOps pipeline (GitHub Actions + DCM)
 -- ============================================================================
 DEFINE TABLE {{ object_name }} (
-    TEST VARCHAR(2) COMMENT 'Test column'
+    TEST VARCHAR(2) COMMENT 'Test column',
+    TEST_2 VARCHAR(2) COMMENT 'Test column number 2'
 )
 COMMENT = 'Test table for the DevOps pipeline';
