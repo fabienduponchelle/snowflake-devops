@@ -14,7 +14,7 @@ targets:
     templating_config: DEV
 
   DCM_STAGING:
-    account_identifier: CGFAKCZ-WTB72471
+    account_identifier: XXXXXXX-FAKE0001
     project_name: DB_DEVOPS.DEPLOYMENT.DCM_DEVOPS_SALES_STAGING
     project_owner: FR_DEPLOYER_SALES_STAGING
     templating_config: STAGING
