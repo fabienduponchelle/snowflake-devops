@@ -97,6 +97,12 @@ jobs:
         with:
           persist-credentials: false
 
+      # A conflicting PR has no merge result to plan: fail with a clear message
+      - name: Check that the PR does not conflict with main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/check_pr_mergeable.sh "$PR_NUMBER"
+
       - name: Checkout the PR merge result in pr/ (data only)
         uses: actions/checkout@v5
         with:
