@@ -11,6 +11,7 @@
 #   promote/2026.49 -> v2026.49
 #   hotfix/*        -> next patch of the latest tag (v2026.49.1, v2026.49.2...)
 # After a hotfix, a back-merge PR main -> develop is opened automatically.
+# After a weekly release, the PROD -> STAGING data clone is started (it waits for approval).
 # Manual run (Run workflow > "Use workflow from" a tag): redeploy / rollback to
 # that tag, no new release.
 # Based on Snowflake-Labs sample "DCM 3) Deploy to PROD".
@@ -254,3 +255,23 @@ jobs:
           gh pr create --repo "$GITHUB_REPOSITORY" --base develop --head "$BRANCH" \
             --title "chore: back-merge ${TAG} into develop" --body "$BODY"
           echo "### 🔁 Back-merge PR opened from ${BRANCH} for ${TAG}" >> "$GITHUB_STEP_SUMMARY"
+  CLONE_STAGING:
+    name: "Start the PROD -> STAGING data clone (waits for approval)"
+    needs: [PREPARE, RELEASE]
+    # Weekly release only (not a hotfix, not a manual redeploy / rollback)
+    if: needs.PREPARE.outputs.kind == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write         # start the clone workflow (workflow_dispatch works with GITHUB_TOKEN)
+    steps:
+      - name: Start "DCM - Clone PROD data to STAGING or DEV"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          gh workflow run dcm_clone_prod_data.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" -f target=STAGING
+          {
+            echo "### 🔄 PROD → STAGING data clone started"
+            echo "- It waits for the approval of the environment \`DCM_CLONE_APPROVAL\`: approve it, or reject it if a test campaign is running on STAGING."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,51 @@
+# =============================================================================
+# Scope of the PROD -> STAGING / DEV data clone (workflow dcm_clone_prod_data.yml)
+# Business data schemas only (Bronze RAW_<SRC>, data products SILVER + GOLD), all
+# cloned at the same point in time. Never cloned: TECH_*, ORCHESTRATION, DBT, APPS,
+# AI_ML, BACKUP*, SANDBOX, DB_COMMON, DB_GOVERNANCE.
+#
+# One entry per schema. Names without the environment suffix (_PROD / _STAGING / _DEV):
+# - database / schema: the schema cloned from <database>_PROD into <database>_<ENV>
+# - project: the DCM project that owns the objects of the schema, redeployed after the clone
+# - deployer: owner of the schema, tables, views... (+ _<ENV>)
+# - runtime_owner: owner of the dynamic tables and executables (+ _<ENV>)
+#
+# Keep it aligned with the platform project (data_sources / data_products).
+# In real life (single repository) this list could be generated from the platform manifest.
+# =============================================================================
+schemas:
+  - database: DB_BRONZE
+    schema: RAW_LEARN_01
+    project: bronze
+    deployer: FR_DEPLOYER_BRONZE
+    runtime_owner: FR_RUNTIME_OWNER_BRONZE_LEARN_01
+
+  - database: DB_BRONZE
+    schema: RAW_LEARN_02
+    project: bronze
+    deployer: FR_DEPLOYER_BRONZE
+    runtime_owner: FR_RUNTIME_OWNER_BRONZE_LEARN_02
+
+  - database: DB_MASTER_DATA
+    schema: SILVER
+    project: master_data
+    deployer: FR_DEPLOYER_MASTER_DATA
+    runtime_owner: FR_RUNTIME_OWNER_MASTER_DATA
+
+  - database: DB_MASTER_DATA
+    schema: GOLD
+    project: master_data
+    deployer: FR_DEPLOYER_MASTER_DATA
+    runtime_owner: FR_RUNTIME_OWNER_MASTER_DATA
+
+  - database: DB_SALES
+    schema: SILVER
+    project: sales
+    deployer: FR_DEPLOYER_SALES
+    runtime_owner: FR_RUNTIME_OWNER_SALES
+
+  - database: DB_SALES
+    schema: GOLD
+    project: sales
+    deployer: FR_DEPLOYER_SALES
+    runtime_owner: FR_RUNTIME_OWNER_SALES
