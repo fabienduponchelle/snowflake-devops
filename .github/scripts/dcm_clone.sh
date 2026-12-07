@@ -165,8 +165,11 @@ case "$STEP" in
       db=$(jq -r .database <<< "$row"); schema=$(jq -r .schema <<< "$row"); deployer=$(jq -r .deployer <<< "$row")
       src="${db}_PROD.${schema}"; tgt="${db}${SUFFIX}.${schema}"
       log "Clone ${src} -> ${tgt} at ${CLONE_TS}"
+      # IGNORE HYBRID TABLES: a schema holding hybrid tables cannot be cloned (error); they are
+      # skipped, then recreated EMPTY by the DCM deployment of the DATA job (no PROD data).
       sql "CREATE OR REPLACE SCHEMA ${tgt} CLONE ${src}
-           AT (TIMESTAMP => TO_TIMESTAMP_TZ('${CLONE_TS}', 'YYYY-MM-DD HH24:MI:SS TZH:TZM'))" > /dev/null
+           AT (TIMESTAMP => TO_TIMESTAMP_TZ('${CLONE_TS}', 'YYYY-MM-DD HH24:MI:SS TZH:TZM'))
+           IGNORE HYBRID TABLES" > /dev/null
       # The clone role owns the new schema: give it back to the target deployer
       sql "GRANT OWNERSHIP ON SCHEMA ${tgt} TO ROLE ${deployer}${SUFFIX} COPY CURRENT GRANTS" > /dev/null
     done
@@ -182,21 +185,33 @@ case "$STEP" in
 
   # ---------------------------------------------------------------------------
   ownership)
-    # A clone keeps the PROD owners on the child objects: give them to the target owners
-    # (conventions: executables and dynamic tables -> runtime owner, the rest -> deployer).
-    # Needs the GRANT INHERITED restored by the platform deployment (visibility).
-    DEPLOYER_TYPES=("TABLES" "VIEWS" "MATERIALIZED VIEWS" "SEQUENCES" "STAGES" "FILE FORMATS" "STREAMS")
-    RUNTIME_TYPES=("DYNAMIC TABLES" "FUNCTIONS" "PROCEDURES" "TASKS" "PIPES")
-    CORE_TYPES=" TABLES VIEWS DYNAMIC_TABLES "
+    # A clone keeps the PROD owners on the child objects: give them to the target owners.
+    # Object types of the cloned data schemas, as allowed by the platform schema access roles
+    # (macro schema_access_roles, sections Bronze RAW_<SRC> / SILVER / GOLD):
+    #   RAW_<SRC>: tables, external tables, iceberg tables
+    #   SILVER:    tables (incl. hybrid), iceberg tables, dynamic tables, views, materialized
+    #              views, sequences, types (+ variables, see below)
+    #   GOLD:      tables (incl. hybrid), iceberg tables, dynamic tables, interactive tables,
+    #              views, materialized views, semantic views
+    # Owners (conventions): dynamic tables -> runtime owner; every other type -> deployer.
+    # The transfer needs the object to be visible to the target deployer: the GRANT INHERITED
+    # restored by the platform deployment give that visibility for each type listed here.
+    # Not handled: variables (no GRANT INHERITED, hence not visible to the deployer).
+    # A type absent from a schema changes nothing. Types marked "check" have a bulk ownership
+    # transfer not validated yet: a failure only warns.
+    DEPLOYER_TYPES=("TABLES" "EXTERNAL TABLES" "ICEBERG TABLES" "VIEWS" "MATERIALIZED VIEWS" "SEQUENCES"
+                    "INTERACTIVE TABLES" "SEMANTIC VIEWS" "TYPES")
+    RUNTIME_TYPES=("DYNAMIC TABLES")
+    CHECK_TYPES=" INTERACTIVE_TABLES SEMANTIC_VIEWS TYPES "
     grant_all() {
       local type="$1" tgt="$2" role="$3"
       if sql "GRANT OWNERSHIP ON ALL ${type} IN SCHEMA ${tgt} TO ROLE ${role} COPY CURRENT GRANTS" > /dev/null; then
         log "  ${type} -> ${role}"
-      elif [[ "$CORE_TYPES" == *" ${type// /_} "* ]]; then
+      elif [[ "$CHECK_TYPES" == *" ${type// /_} "* ]]; then
+        log "::warning::Ownership transfer of ${type} in ${tgt} failed (bulk transfer not validated for this type): check the owners of these objects."
+      else
         log "::error::Ownership transfer of ${type} in ${tgt} failed."
         exit 1
-      else
-        log "::warning::Ownership transfer of ${type} in ${tgt} failed (type not used or not supported here)."
       fi
     }
     for row in $(scope_rows); do
