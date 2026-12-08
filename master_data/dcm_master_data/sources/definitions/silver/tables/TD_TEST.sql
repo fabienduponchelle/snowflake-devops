@@ -4,6 +4,7 @@
 -- Test table used to validate the DevOps pipeline (GitHub Actions + DCM)
 -- ============================================================================
 DEFINE TABLE {{ object_name }} (
-    TEST VARCHAR(10) COMMENT 'Test column / hotfix test'
+    TEST VARCHAR(10) COMMENT 'Test column / hotfix test',
+    SNOW VARCHAR(10) COMMENT 'From Snowflake'
 )
 COMMENT = 'Test table for the DevOps pipeline';
