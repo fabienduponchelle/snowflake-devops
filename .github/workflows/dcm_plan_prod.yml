@@ -75,16 +75,33 @@ jobs:
             echo "::error::Run this workflow from ${DEFAULT_BRANCH} or main (Use workflow from), not from ${GITHUB_REF}."
             exit 1
           fi
-          PR_JSON=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json baseRefName,isCrossRepository)
+          PR_JSON=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json baseRefName,isCrossRepository,headRefName)
           if [ "$(echo "$PR_JSON" | jq -r .baseRefName)" != "main" ] || [ "$(echo "$PR_JSON" | jq -r .isCrossRepository)" = "true" ]; then
             echo "::error::PR #${PR_NUMBER} must target main and come from this repository."
             exit 1
           fi
+          # Only a promotion (promote/*) or a hotfix (hotfix/*) may reach main: "DCM - Deploy PROD"
+          # recognises them by their branch name to create the release tag and, after a hotfix,
+          # the back-merge PR. Any other name would deploy PROD without tag nor back-merge.
+          HEAD_REF=$(echo "$PR_JSON" | jq -r .headRefName)
+          case "$HEAD_REF" in
+            promote/*|hotfix/*) echo "Branch ${HEAD_REF}: allowed to main." ;;
+            *)
+              echo "::error::Branch '${HEAD_REF}' cannot be merged into main: use hotfix/<ticket>-<desc> (branch from main) or a promotion (Prepare weekly release)."
+              exit 1
+              ;;
+          esac
 
       - name: Checkout the default branch (trusted scripts)
         uses: actions/checkout@v5
         with:
           persist-credentials: false
+
+      # A conflicting PR has no merge result to plan: fail with a clear message
+      - name: Check that the PR does not conflict with main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/check_pr_mergeable.sh "$PR_NUMBER"
 
       - name: Checkout the PR merge result in pr/ (data only)
         uses: actions/checkout@v5
