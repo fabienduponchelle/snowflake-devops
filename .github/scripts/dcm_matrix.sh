@@ -33,7 +33,7 @@
 set -euo pipefail
 
 # Dependencies first
-DEPLOY_ORDER="platform governance common bronze master_data sales"
+DEPLOY_ORDER="platform common governance bronze master_data sales"
 # Projects deployed from reviewed branches only, with dedicated identities
 PRIVILEGED="platform governance"
 ENV_TARGETS="DCM_DEV DCM_STAGING DCM_PROD"
